@@ -1,16 +1,28 @@
 # icmd
 
-**Turn any live iOS app into a scriptable localhost service for humans & AI agents.**
+**Turn any live iOS app into a scriptable localhost service (*App As A Service*) for humans & AI agents.**  
+**116× faster than WebDriverAgent** on physical iPhones — with SpringBoard system-alert handling, 1× JPEG fast screenshots, and direct app-internal business RPC.
 
-`icmd` flips mobile automation inside out: instead of treating a running iOS app as an opaque box of pixels driven by heavy external WebDriver stacks, `icmd` exposes the live app itself as a **`< 5 ms` localhost JSON-RPC service** (`127.0.0.1:47666`, DEBUG-only) paired with an optional **~250-line XCTest sidecar** (`127.0.0.1:47667`) for out-of-process SpringBoard system alerts and Release-build HID gestures.
+![icmd vs WebDriverAgent live race on physical iPhone 17 Pro](docs/demo/icmd_vs_wda_preview.gif)
+
+> Full 1080p video: [`docs/demo/icmd_vs_wda_iphone17pro.mp4`](docs/demo/icmd_vs_wda_iphone17pro.mp4) · Measured on physical **iPhone 17 Pro** (iOS 27.3, USB `iproxy`, same live screen, 10 runs + 2 warmup)
+
+| Operation (iPhone 17 Pro, p50) | `icmd 2.0` | `WebDriverAgent 8.9.4` | Advantage |
+| --- | ---: | ---: | --- |
+| **UI Tree (`viewTree` vs WDA `/source`)** | **5.71 ms** | 663.58 ms | **116.2× faster** |
+| **Modal / System Alert Check** | **2.24 ms** (in-app) / **78.48 ms** (system) | 333.69 ms | **149× / 4.3× faster** |
+| **Fast Screenshot (`1× JPEG` vs WDA)** | **92.12 ms** (48 KB) | 138.61 ms (841 KB) | **1.5× faster & 17× smaller** |
+| **App-Internal Business RPC** | **5.35 ms** | Not supported | **Only in `icmd`** |
+
+`icmd` flips mobile automation inside out: instead of driving an opaque box of pixels through a heavy external WebDriver stack, `icmd` exposes the live app itself as a **millisecond localhost JSON-RPC service** (`127.0.0.1:47666`, DEBUG-only, Swift & ObjC full parity) paired with an optional, stoppable **~300-line XCTest sidecar** (`127.0.0.1:47667`) for out-of-process SpringBoard system alerts, GPU-framebuffer screenshots, and Release-build HID gestures.
 
 | Capability | `icmd` (`ICMDKit` + `ICMDRunner`) | WebDriverAgent / Appium |
 | --- | --- | --- |
-| View tree & screenshot latency | **`< 5 ms`** (in-process UIKit RPC) | 200–1,500 ms (XCTest snapshot IPC) |
 | Dependencies | **Zero** (POSIX sockets + Python 3 stdlib) | Node / Appium / WDA / Carthage |
 | In-app `UIAlertController` & Modal dismissal | **`icmd dismiss`** (supports `--silent` for assert popups) | Click-only |
-| SpringBoard system alerts (*Paste / Local Network*) | **`icmd dismiss --system`** (via ~250-line `ICMDRunner`) | Full WDA required |
-| Smooth scroll benchmarks | Built-in `CADisplayLink` `autoscroll` + HID `swipe` | External scripts |
+| SpringBoard system alerts (*Paste / Local Network*) | **`icmd dismiss --system`** (on-demand `ICMDRunner`, 0 idle overhead) | Full WDA required |
+| Custom business-state RPC | **`registerCommand`** on both `:47666` & `:47667` | Unsupported |
+| Smooth scroll benchmarks | Built-in `CADisplayLink` `autoscroll` + velocity-aware HID `swipe` | External scripts |
 | Release binary isolation | **`#if DEBUG` stripped completely** (0 symbols in Release) | External |
 | AI Coding Agent ready | Ships with [`skills/icmd/SKILL.md`](skills/icmd/SKILL.md) | Custom glue |
 
@@ -99,10 +111,6 @@ Both channels support custom commands:
 
 ## Testing & Benchmarks
 
-![icmd vs WebDriverAgent live race on physical iPhone 17 Pro](docs/demo/icmd_vs_wda_preview.gif)
-
-Full 1080p video: [`docs/demo/icmd_vs_wda_iphone17pro.mp4`](docs/demo/icmd_vs_wda_iphone17pro.mp4)
-
 ```bash
 # Run CLI & JSON-RPC integration tests (mock loopback servers, no device needed)
 python3 -m unittest discover -s tests -v
@@ -114,7 +122,7 @@ python3 scripts/benchmark_vs_wda.py --device "iPhone17Pro" --runs 10 --warmup 2 
 python3 scripts/benchmark_icmd.py --device "iPhone17Pro" --runs 15 --warmup 2
 ```
 
-### Real-Device Benchmark: `icmd 2.0` vs `WebDriverAgent 8.9.4` (iPhone 17 Pro, iOS 27.3, USB `iproxy`)
+### Full Real-Device Benchmark Breakdown (`icmd 2.0` vs `WebDriverAgent 8.9.4`)
 
 Same physical device, same live screen (`Copytain`, 10 runs + 2 warmup):
 
