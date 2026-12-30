@@ -94,7 +94,7 @@ Both channels support custom commands:
 
 ## Built-In Commands
 
-- **In-app (`:47666`)**: `ping`, `viewTree`, `captureScreen`, `tap` (`UIControl` / `UISwitch` / `UITableView` / `UICollectionView` / `accessibilityActivate`), `scroll`, `autoScroll` (ObjC), `setText`, `modal`, `dismissModal`, plus app-defined custom commands (`registerCommand:`).
+- **In-app (`:47666`, Swift & ObjC full parity)**: `ping`, `listCommands`, `viewTree`, `captureScreen`, `tap` (`UIControl` / `UISwitch` / `UITableView` / `UICollectionView` / `accessibilityActivate`), `scroll` (`overshoot` / `endDragging`), `autoScroll` (`CADisplayLink`), `setText`, `modal`, `dismissModal`, plus app-defined custom commands (`registerCommand:`).
 - **XCTest Sidecar (`:47667`)**: `ping`, `listCommands`, `systemAlert`, `dismissSystemAlert`, `hidTap`, `hidSwipe`, `home`, `activateApp`, `terminateApp`, `systemShot`, `stop`, plus custom commands (`ICMDRunnerServerTests.registerCommand(_:handler:)`).
 
 ## Security Model

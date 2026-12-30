@@ -1,6 +1,7 @@
 #if I_DEBUG_COMMAND_KIT && canImport(UIKit)
 import Darwin
 import Foundation
+import QuartzCore
 import UIKit
 
 /// A local, DEBUG-only command server for inspecting and driving a UIKit app.
@@ -15,9 +16,11 @@ public final class DebugCommandServer: @unchecked Sendable {
 
     private static let builtInCommands: Set<String> = [
         "ping",
+        "listCommands",
         "viewTree",
         "tap",
         "scroll",
+        "autoScroll",
         "setText",
         "captureScreen",
         "modal",
@@ -30,11 +33,12 @@ public final class DebugCommandServer: @unchecked Sendable {
     private let clientQueue = DispatchQueue(label: "com.idebugcommandkit.client", attributes: .concurrent)
     private let commandHandlersLock = NSLock()
     private let maxRequestBytes = 16 * 1024 * 1024
-    private let socketTimeoutSeconds: Int = 3
+    private let socketTimeoutSeconds: Int = 10
 
     private var commandHandlers: [String: CommandHandler] = [:]
     private var serverSocket: Int32 = -1
     private var acceptSource: DispatchSourceRead?
+    private var activeAutoScroll: DebugAutoScrollSession?
 
     /// Creates a server that will listen on loopback when `start()` is called.
     ///
@@ -64,6 +68,10 @@ public final class DebugCommandServer: @unchecked Sendable {
 
     /// Stops the listener. A later `start()` creates a new listener.
     public func stop() {
+        DispatchQueue.main.async { [weak self] in
+            self?.activeAutoScroll?.stopAndFinish()
+            self?.activeAutoScroll = nil
+        }
         queue.async { [weak self] in
             guard let self, let acceptSource else { return }
             self.acceptSource = nil
@@ -251,6 +259,15 @@ public final class DebugCommandServer: @unchecked Sendable {
                 "timestamp": Date().timeIntervalSince1970
             ])
 
+        case "listCommands":
+            commandHandlersLock.lock()
+            let customNames = Array(commandHandlers.keys).sorted()
+            commandHandlersLock.unlock()
+            return okResponse(id: id, payload: [
+                "builtin": Array(Self.builtInCommands).sorted(),
+                "custom": customNames
+            ])
+
         case "viewTree":
             let includeHidden = params["includeHidden"] as? Bool ?? false
             let maxDepth = params["maxDepth"] as? Int ?? 8
@@ -275,6 +292,14 @@ public final class DebugCommandServer: @unchecked Sendable {
                 return okResponse(id: id, payload: payload)
             case .failure(let error):
                 return errorResponse(id: id, code: "scroll_failed", message: error.message)
+            }
+
+        case "autoScroll":
+            switch autoScroll(params: params) {
+            case .success(let payload):
+                return okResponse(id: id, payload: payload)
+            case .failure(let error):
+                return errorResponse(id: id, code: "auto_scroll_failed", message: error.message)
             }
 
         case "setText":
@@ -556,10 +581,15 @@ public final class DebugCommandServer: @unchecked Sendable {
                 return .failure(DebugCommandError(message: "Unsupported direction: \(request.direction). Use up, down, left, or right."))
             }
 
-            target.x = min(max(target.x, -scrollView.adjustedContentInset.left), maxOffset.x)
-            target.y = min(max(target.y, -scrollView.adjustedContentInset.top), maxOffset.y)
+            let minX = -scrollView.adjustedContentInset.left
+            let minY = -scrollView.adjustedContentInset.top
+            target.x = min(max(target.x, minX - request.overshoot), maxOffset.x + request.overshoot)
+            target.y = min(max(target.y, minY - request.overshoot), maxOffset.y + request.overshoot)
             scrollView.setContentOffset(target, animated: request.animated)
             scrollView.layoutIfNeeded()
+            if request.endDragging {
+                scrollView.delegate?.scrollViewDidEndDragging?(scrollView, willDecelerate: false)
+            }
 
             return .success([
                 "target": self.viewSummary(scrollView, window: scrollView.window),
@@ -569,6 +599,79 @@ public final class DebugCommandServer: @unchecked Sendable {
                 "before": self.pointDictionary(before),
                 "after": self.pointDictionary(target),
                 "maximum": self.pointDictionary(maxOffset)
+            ])
+        }
+    }
+
+    private func autoScroll(params: [String: Any]) -> Result<[String: Any], DebugCommandError> {
+        let request = DebugAutoScrollRequest(params: params)
+        let semaphore = request.wait ? DispatchSemaphore(value: 0) : nil
+        let resultBox = DebugAutoScrollResultBox()
+
+        let startResult: Result<[String: Any], DebugCommandError> = runOnMain {
+            self.activeAutoScroll?.stopAndFinish()
+            self.activeAutoScroll = nil
+
+            guard let scene = self.activeWindowScene() else {
+                semaphore?.signal()
+                return .failure(DebugCommandError(message: "No foreground window scene is available."))
+            }
+
+            let scrollView: UIScrollView?
+            if let x = request.x, let y = request.y {
+                let scale = request.usesPixels ? scene.screen.scale : 1
+                let point = CGPoint(x: x / Double(scale), y: y / Double(scale))
+                scrollView = self.target(atScenePoint: point, in: scene)?.view.ancestor(of: UIScrollView.self)
+            } else if request.query.hasCriteria {
+                scrollView = self.target(matching: request.query, in: scene)?.view.ancestor(of: UIScrollView.self)
+            } else {
+                let lookupDir = request.direction == "both" ? "down" : request.direction
+                scrollView = self.primaryScrollableView(in: scene, direction: lookupDir)
+            }
+
+            guard let scrollView else {
+                semaphore?.signal()
+                return .failure(DebugCommandError(message: "No visible scrollable UIScrollView found."))
+            }
+
+            let summary = self.viewSummary(scrollView, window: scrollView.window)
+            let session = DebugAutoScrollSession(
+                scrollView: scrollView,
+                duration: request.duration,
+                speed: request.speed,
+                direction: request.direction == "up" ? -1 : 1,
+                bounceBothWays: request.direction == "both"
+            )
+            session.completion = { [weak self, weak session] finished in
+                resultBox.value = finished
+                if let self, let session, self.activeAutoScroll === session {
+                    self.activeAutoScroll = nil
+                }
+                semaphore?.signal()
+            }
+            self.activeAutoScroll = session
+            session.start()
+            return .success(summary)
+        }
+
+        switch startResult {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let targetSummary):
+            if let semaphore {
+                _ = semaphore.wait(timeout: .now() + request.duration + 3.0)
+                return .success([
+                    "status": "completed",
+                    "target": targetSummary,
+                    "result": resultBox.value ?? [:]
+                ])
+            }
+            return .success([
+                "status": "started",
+                "direction": request.direction,
+                "duration": request.duration,
+                "speed": request.speed,
+                "target": targetSummary
             ])
         }
     }
@@ -1283,6 +1386,8 @@ private struct DebugScrollRequest: Sendable {
     let direction: String
     let amount: Double
     let animated: Bool
+    let overshoot: Double
+    let endDragging: Bool
     let x: Double?
     let y: Double?
     let usesPixels: Bool
@@ -1292,10 +1397,135 @@ private struct DebugScrollRequest: Sendable {
         direction = (params["direction"] as? String ?? "down").lowercased()
         amount = max(1, params["amount"] as? Double ?? 360)
         animated = params["animated"] as? Bool ?? false
+        overshoot = max(0, params["overshoot"] as? Double ?? 0)
+        endDragging = params["endDragging"] as? Bool ?? false
         x = params["x"] as? Double
         y = params["y"] as? Double
         usesPixels = (params["coordinateSpace"] as? String) == "pixels"
         query = DebugViewQuery(params: params["query"] as? [String: Any] ?? params)
+    }
+}
+
+private struct DebugAutoScrollRequest: Sendable {
+    let direction: String
+    let duration: Double
+    let speed: Double
+    let wait: Bool
+    let x: Double?
+    let y: Double?
+    let usesPixels: Bool
+    let query: DebugViewQuery
+
+    init(params: [String: Any]) {
+        direction = (params["direction"] as? String ?? "both").lowercased()
+        duration = max(0.5, min(params["duration"] as? Double ?? 10.0, 60.0))
+        speed = max(50.0, min(params["speed"] as? Double ?? 900.0, 5000.0))
+        wait = params["wait"] as? Bool ?? false
+        x = params["x"] as? Double
+        y = params["y"] as? Double
+        usesPixels = (params["coordinateSpace"] as? String) == "pixels"
+        query = DebugViewQuery(params: params["query"] as? [String: Any] ?? params)
+    }
+}
+
+private final class DebugAutoScrollResultBox: @unchecked Sendable {
+    var value: [String: Any]?
+}
+
+@MainActor
+private final class DebugAutoScrollSession: NSObject {
+    weak var scrollView: UIScrollView?
+    let duration: CFTimeInterval
+    let speed: CGFloat
+    var direction: CGFloat
+    let bounceBothWays: Bool
+    var completion: (([String: Any]) -> Void)?
+
+    private var displayLink: CADisplayLink?
+    private var startTime: CFTimeInterval = 0
+    private var lastTimestamp: CFTimeInterval = 0
+    private var totalDistance: CGFloat = 0
+    private var frameCount: Int = 0
+
+    init(
+        scrollView: UIScrollView,
+        duration: CFTimeInterval,
+        speed: CGFloat,
+        direction: CGFloat,
+        bounceBothWays: Bool
+    ) {
+        self.scrollView = scrollView
+        self.duration = duration
+        self.speed = speed
+        self.direction = direction
+        self.bounceBothWays = bounceBothWays
+        super.init()
+    }
+
+    func start() {
+        startTime = CACurrentMediaTime()
+        lastTimestamp = startTime
+        let link = CADisplayLink(target: self, selector: #selector(onTick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    func stopAndFinish() {
+        displayLink?.invalidate()
+        displayLink = nil
+        let elapsed = CACurrentMediaTime() - startTime
+        if let cb = completion {
+            completion = nil
+            let offset = scrollView?.contentOffset ?? .zero
+            cb([
+                "elapsedSeconds": elapsed,
+                "frames": frameCount,
+                "totalDistance": Double(totalDistance),
+                "finalOffset": [
+                    "x": Double(offset.x),
+                    "y": Double(offset.y)
+                ]
+            ])
+        }
+    }
+
+    @objc
+    private func onTick(_ link: CADisplayLink) {
+        guard let sv = scrollView, sv.window != nil else {
+            stopAndFinish()
+            return
+        }
+        let now = CACurrentMediaTime()
+        if (now - startTime) >= duration {
+            stopAndFinish()
+            return
+        }
+        var dt = now - lastTimestamp
+        if dt <= 0 || dt > 0.25 {
+            dt = 1.0 / 60.0
+        }
+        lastTimestamp = now
+        frameCount += 1
+
+        let minY = -sv.adjustedContentInset.top
+        let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        if maxY <= minY + 1.0 {
+            stopAndFinish()
+            return
+        }
+
+        let step = speed * CGFloat(dt) * direction
+        var nextY = sv.contentOffset.y + step
+        if nextY >= maxY {
+            nextY = maxY
+            if bounceBothWays { direction = -1 }
+        } else if nextY <= minY {
+            nextY = minY
+            if bounceBothWays { direction = 1 }
+        }
+
+        totalDistance += abs(nextY - sv.contentOffset.y)
+        sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: nextY), animated: false)
     }
 }
 

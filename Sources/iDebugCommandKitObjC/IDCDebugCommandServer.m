@@ -31,6 +31,7 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
     dispatch_once(&onceToken, ^{
         commands = [NSSet setWithArray:@[
             @"ping",
+            @"listCommands",
             @"viewTree",
             @"captureScreen",
             @"tap",
@@ -480,6 +481,17 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
                 @"appState": stateStr,
                 @"timestamp": @([[NSDate date] timeIntervalSince1970]),
             }];
+        }];
+    }
+    if ([cmd isEqualToString:@"listCommands"]) {
+        NSArray<NSString *> *customNames = nil;
+        @synchronized(self.customHandlers) {
+            customNames = [[self.customHandlers allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        }
+        NSArray<NSString *> *builtinNames = [[IDCBuiltInCommands() allObjects] sortedArrayUsingSelector:@selector(compare:)];
+        return [self okResponseWithId:reqId payload:@{
+            @"builtin": builtinNames ?: @[],
+            @"custom": customNames ?: @[],
         }];
     }
     if ([cmd isEqualToString:@"viewTree"]) {

@@ -70,7 +70,7 @@ def parse_args():
     add_query_arguments(scroll)
     add_coordinate_arguments(scroll)
 
-    auto = sub.add_parser("autoscroll", help="CADisplayLink smooth scroll benchmark (ObjC server).")
+    auto = sub.add_parser("autoscroll", help="CADisplayLink smooth scroll benchmark (Swift & ObjC servers).")
     auto.add_argument("--direction", choices=["down", "up", "both"], default="both")
     auto.add_argument("--duration", type=float, default=8.0)
     auto.add_argument("--speed", type=float, default=900.0)
