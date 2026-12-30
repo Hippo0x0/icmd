@@ -12,6 +12,7 @@
 
 #import <QuartzCore/QuartzCore.h>
 #import <arpa/inet.h>
+#import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <netinet/in.h>
@@ -24,6 +25,17 @@ static const uint16_t kIDCDefaultPort = 47666;
 static NSString *const kIDCDefaultToken = @"icmd-debug";
 static const NSUInteger kIDCMaxRequestBytes = 16 * 1024 * 1024;
 static const int kIDCSocketTimeoutSeconds = 10;
+
+static void IDCEnableInProcessAccessibilityIfNeeded(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        typedef void (*IDCSetAXEnabledFn)(BOOL);
+        void *sym = dlsym(RTLD_DEFAULT, "_AXSApplicationAccessibilitySetEnabled");
+        if (sym) {
+            ((IDCSetAXEnabledFn)sym)(YES);
+        }
+    });
+}
 
 static NSSet<NSString *> *IDCBuiltInCommands(void) {
     static NSSet<NSString *> *commands = nil;
@@ -223,6 +235,9 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
 }
 
 - (BOOL)startWithPort:(uint16_t)port token:(NSString *)token {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        IDCEnableInProcessAccessibilityIfNeeded();
+    });
     __block BOOL started = NO;
     dispatch_sync(self.serverQueue, ^{
         if (self.isRunning) {
@@ -679,20 +694,39 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
             NSString *childPath = [NSString stringWithFormat:@"%@.%lu", indexPath, (unsigned long)idx];
             [children addObject:[self serializeView:sub window:window indexPath:childPath depth:depth + 1 maxDepth:maxDepth includeHidden:includeHidden]];
         }
-        NSArray *accElements = view.accessibilityElements;
-        if (accElements.count > 0) {
-            for (NSUInteger idx = 0; idx < accElements.count; idx++) {
-                id item = accElements[idx];
-                if (![item isKindOfClass:[NSObject class]] || [item isKindOfClass:[UIView class]]) {
-                    continue;
-                }
-                NSString *accPath = [NSString stringWithFormat:@"%@.a%lu", indexPath, (unsigned long)idx];
-                [children addObject:[self serializeAccessibilityElement:(NSObject *)item indexPath:accPath depth:depth + 1 maxDepth:maxDepth]];
-            }
+        NSArray<NSObject *> *accElements = [self childAccessibilityElementsOf:view];
+        for (NSUInteger idx = 0; idx < accElements.count; idx++) {
+            NSString *accPath = [NSString stringWithFormat:@"%@.a%lu", indexPath, (unsigned long)idx];
+            [children addObject:[self serializeAccessibilityElement:accElements[idx] indexPath:accPath depth:depth + 1 maxDepth:maxDepth]];
         }
     }
     node[@"children"] = children;
     return node;
+}
+
+- (NSArray<NSObject *> *)childAccessibilityElementsOf:(NSObject *)object {
+    NSMutableArray<NSObject *> *result = [NSMutableArray array];
+    NSArray *raw = object.accessibilityElements;
+    if (raw.count > 0) {
+        for (id item in raw) {
+            if ([item isKindOfClass:[NSObject class]] && ![item isKindOfClass:[UIView class]] && item != object) {
+                [result addObject:(NSObject *)item];
+            }
+        }
+        if (result.count > 0) {
+            return result;
+        }
+    }
+    NSInteger count = [object accessibilityElementCount];
+    if (count != NSNotFound && count > 0 && count < 2000) {
+        for (NSInteger idx = 0; idx < count; idx++) {
+            id item = [object accessibilityElementAtIndex:idx];
+            if ([item isKindOfClass:[NSObject class]] && ![item isKindOfClass:[UIView class]] && item != object) {
+                [result addObject:(NSObject *)item];
+            }
+        }
+    }
+    return result;
 }
 
 - (NSDictionary *)accessibilityElementSummary:(NSObject *)element {
@@ -729,35 +763,28 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
     d[@"indexPath"] = indexPath;
     NSMutableArray *children = [NSMutableArray array];
     if (depth < maxDepth) {
-        NSArray *nested = element.accessibilityElements;
+        NSArray<NSObject *> *nested = [self childAccessibilityElementsOf:element];
         for (NSUInteger idx = 0; idx < nested.count; idx++) {
-            id item = nested[idx];
-            if (![item isKindOfClass:[NSObject class]] || [item isKindOfClass:[UIView class]]) {
-                continue;
-            }
             NSString *childPath = [NSString stringWithFormat:@"%@.a%lu", indexPath, (unsigned long)idx];
-            [children addObject:[self serializeAccessibilityElement:(NSObject *)item indexPath:childPath depth:depth + 1 maxDepth:maxDepth]];
+            [children addObject:[self serializeAccessibilityElement:nested[idx] indexPath:childPath depth:depth + 1 maxDepth:maxDepth]];
         }
     }
     d[@"children"] = children;
     return d;
 }
 
-- (void)collectAccessibilityElementsFromObject:(NSObject *)obj into:(NSMutableArray<NSObject *> *)out {
+- (void)collectAccessibilityElementsFromObject:(NSObject *)obj into:(NSMutableArray<NSObject *> *)out depth:(NSInteger)depth {
+    if (depth >= 24) return;
     [out addObject:obj];
-    for (id item in obj.accessibilityElements) {
-        if ([item isKindOfClass:[NSObject class]] && ![item isKindOfClass:[UIView class]]) {
-            [self collectAccessibilityElementsFromObject:(NSObject *)item into:out];
-        }
+    for (NSObject *child in [self childAccessibilityElementsOf:obj]) {
+        [self collectAccessibilityElementsFromObject:child into:out depth:depth + 1];
     }
 }
 
 - (void)collectAccessibilityElementsInView:(UIView *)view into:(NSMutableArray<NSObject *> *)out {
     if (view.hidden || view.alpha <= 0.01) return;
-    for (id item in view.accessibilityElements) {
-        if ([item isKindOfClass:[NSObject class]] && ![item isKindOfClass:[UIView class]]) {
-            [self collectAccessibilityElementsFromObject:(NSObject *)item into:out];
-        }
+    for (NSObject *child in [self childAccessibilityElementsOf:view]) {
+        [self collectAccessibilityElementsFromObject:child into:out depth:0];
     }
     for (UIView *sub in view.subviews.reverseObjectEnumerator) {
         [self collectAccessibilityElementsInView:sub into:out];

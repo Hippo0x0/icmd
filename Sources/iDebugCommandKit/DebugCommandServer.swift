@@ -61,6 +61,9 @@ public final class DebugCommandServer: @unchecked Sendable {
 
     /// Starts the loopback listener. Repeated calls are safe.
     public func start() {
+        DispatchQueue.main.async {
+            Self.enableInProcessAccessibilityIfNeeded()
+        }
         queue.async { [weak self] in
             self?.startListeningIfNeeded()
         }
@@ -419,7 +422,8 @@ public final class DebugCommandServer: @unchecked Sendable {
         includeHidden: Bool,
         maxDepth: Int
     ) -> Result<[String: Any], DebugCommandError> {
-        runOnMain {
+        let result = runOnMain { () -> Result<[String: Any], DebugCommandError> in
+            Self.enableInProcessAccessibilityIfNeeded()
             guard let scene = self.activeWindowScene() else {
                 return .failure(DebugCommandError(message: "No foreground window scene is available."))
             }
@@ -444,11 +448,27 @@ public final class DebugCommandServer: @unchecked Sendable {
                 }
             ])
         }
+        return result
+    }
+
+    @MainActor
+    private static var didEnableAccessibility = false
+
+    @MainActor
+    private static func enableInProcessAccessibilityIfNeeded() {
+        guard !didEnableAccessibility else { return }
+        didEnableAccessibility = true
+        typealias SetEnabledFn = @convention(c) (DarwinBoolean) -> Void
+        if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXSApplicationAccessibilitySetEnabled") {
+            let fn = unsafeBitCast(sym, to: SetEnabledFn.self)
+            fn(true)
+        }
     }
 
     private func tap(params: [String: Any]) -> Result<[String: Any], DebugCommandError> {
         let request = DebugTapRequest(params: params)
         return runOnMain { () -> Result<[String: Any], DebugCommandError> in
+            Self.enableInProcessAccessibilityIfNeeded()
             guard let scene = self.activeWindowScene() else {
                 return .failure(DebugCommandError(message: "No foreground window scene is available."))
             }
@@ -566,6 +586,7 @@ public final class DebugCommandServer: @unchecked Sendable {
     private func scroll(params: [String: Any]) -> Result<[String: Any], DebugCommandError> {
         let request = DebugScrollRequest(params: params)
         return runOnMain { () -> Result<[String: Any], DebugCommandError> in
+            Self.enableInProcessAccessibilityIfNeeded()
             guard let scene = self.activeWindowScene() else {
                 return .failure(DebugCommandError(message: "No foreground window scene is available."))
             }
@@ -1242,21 +1263,44 @@ public final class DebugCommandServer: @unchecked Sendable {
                 includeHidden: includeHidden
             )
         }
-        if let rawElements = view.accessibilityElements {
-            for (idx, item) in rawElements.enumerated() {
-                guard let obj = item as? NSObject, !(obj is UIView) else { continue }
-                children.append(
-                    accessibilityElementDictionary(
-                        obj,
-                        indexPath: "\(indexPath).a\(idx)",
-                        depth: depth + 1,
-                        maxDepth: maxDepth
-                    )
+        for (idx, obj) in childAccessibilityElements(of: view).enumerated() {
+            children.append(
+                accessibilityElementDictionary(
+                    obj,
+                    indexPath: "\(indexPath).a\(idx)",
+                    depth: depth + 1,
+                    maxDepth: maxDepth
                 )
-            }
+            )
         }
         dictionary["children"] = children
         return dictionary
+    }
+
+    @MainActor
+    private func childAccessibilityElements(of object: NSObject) -> [NSObject] {
+        var result: [NSObject] = []
+        if let rawElements = object.accessibilityElements, !rawElements.isEmpty {
+            for item in rawElements {
+                if let obj = item as? NSObject, !(obj is UIView), obj !== object {
+                    result.append(obj)
+                }
+            }
+            if !result.isEmpty {
+                return result
+            }
+        }
+        let count = object.accessibilityElementCount()
+        if count != NSNotFound && count > 0 && count < 2000 {
+            for idx in 0..<count {
+                if let obj = object.accessibilityElement(at: idx) as? NSObject,
+                   !(obj is UIView),
+                   obj !== object {
+                    result.append(obj)
+                }
+            }
+        }
+        return result
     }
 
     @MainActor
@@ -1301,9 +1345,8 @@ public final class DebugCommandServer: @unchecked Sendable {
         var dict = accessibilityElementSummary(element)
         dict["indexPath"] = indexPath
         var children: [[String: Any]] = []
-        if depth < maxDepth, let nested = element.accessibilityElements {
-            for (idx, item) in nested.enumerated() {
-                guard let obj = item as? NSObject, !(obj is UIView) else { continue }
+        if depth < maxDepth {
+            for (idx, obj) in childAccessibilityElements(of: element).enumerated() {
                 children.append(
                     accessibilityElementDictionary(
                         obj,
@@ -1321,11 +1364,8 @@ public final class DebugCommandServer: @unchecked Sendable {
     @MainActor
     private func collectAccessibilityElements(in view: UIView, into out: inout [NSObject]) {
         guard !view.isHidden, view.alpha > 0.01 else { return }
-        if let rawElements = view.accessibilityElements {
-            for item in rawElements {
-                guard let obj = item as? NSObject, !(obj is UIView) else { continue }
-                collectNestedAccessibilityElements(obj, into: &out)
-            }
+        for obj in childAccessibilityElements(of: view) {
+            collectNestedAccessibilityElements(obj, into: &out, depth: 0)
         }
         for sub in view.subviews.reversed() {
             collectAccessibilityElements(in: sub, into: &out)
@@ -1333,13 +1373,11 @@ public final class DebugCommandServer: @unchecked Sendable {
     }
 
     @MainActor
-    private func collectNestedAccessibilityElements(_ element: NSObject, into out: inout [NSObject]) {
+    private func collectNestedAccessibilityElements(_ element: NSObject, into out: inout [NSObject], depth: Int) {
+        guard depth < 24 else { return }
         out.append(element)
-        if let nested = element.accessibilityElements {
-            for item in nested {
-                guard let obj = item as? NSObject, !(obj is UIView) else { continue }
-                collectNestedAccessibilityElements(obj, into: &out)
-            }
+        for obj in childAccessibilityElements(of: element) {
+            collectNestedAccessibilityElements(obj, into: &out, depth: depth + 1)
         }
     }
 
