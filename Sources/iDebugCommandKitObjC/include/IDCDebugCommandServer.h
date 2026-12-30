@@ -49,6 +49,8 @@ typedef NSDictionary<NSString *, id> * _Nullable (^IDCDebugCommandHandler)(
 /// - `scroll` (supports optional `overshoot` and `endDragging`)
 /// - `setText`
 /// - `autoScroll` (smooth CADisplayLink-driven scroll for repeatable benchmarks)
+/// - `modal` (inspect topmost presented UIAlertController or modal UIViewController)
+/// - `dismissModal` (dismiss topmost UIAlertController or modal UIViewController)
 @interface IDCDebugCommandServer : NSObject
 
 @property (nonatomic, assign, readonly) BOOL isRunning;

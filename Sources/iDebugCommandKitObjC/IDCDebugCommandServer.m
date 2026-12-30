@@ -37,6 +37,8 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
             @"scroll",
             @"setText",
             @"autoScroll",
+            @"modal",
+            @"dismissModal",
         ]];
     });
     return commands;
@@ -507,6 +509,16 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
     }
     if ([cmd isEqualToString:@"autoScroll"]) {
         return [self handleAutoScrollWithId:reqId params:params];
+    }
+    if ([cmd isEqualToString:@"modal"]) {
+        return [self runOnMainSync:^NSDictionary *{
+            return [self handleModalWithId:reqId params:params];
+        }];
+    }
+    if ([cmd isEqualToString:@"dismissModal"]) {
+        return [self runOnMainSync:^NSDictionary *{
+            return [self handleDismissModalWithId:reqId params:params];
+        }];
     }
 
     IDCDebugCommandHandler custom = nil;
@@ -1002,7 +1014,18 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
             @"point": ptDict,
         }];
     }
-    return [self errorResponseWithId:reqId code:@"tap_failed" message:@"Matched view has no activatable UIKit control or cell ancestor."];
+    UIView *accCur = target;
+    while (accCur) {
+        if ([accCur accessibilityActivate]) {
+            return [self okResponseWithId:reqId payload:@{
+                @"action": @"accessibilityActivate",
+                @"target": [self viewSummary:accCur window:accCur.window],
+                @"point": ptDict,
+            }];
+        }
+        accCur = accCur.superview;
+    }
+    return [self errorResponseWithId:reqId code:@"tap_failed" message:@"Matched view has no activatable UIKit control, cell, or accessibility action."];
 }
 
 - (NSDictionary *)handleScrollWithId:(nullable NSString *)reqId params:(NSDictionary *)params {
@@ -1177,6 +1200,168 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
         @"duration": @(duration),
         @"speed": @(speed),
         @"target": targetSummary ?: @{},
+    }];
+}
+
+#pragma mark - Modal & Alert Inspection / Dismissal
+
+- (NSString *)alertActionStyleName:(UIAlertActionStyle)style {
+    switch (style) {
+        case UIAlertActionStyleCancel: return @"cancel";
+        case UIAlertActionStyleDestructive: return @"destructive";
+        default: return @"default";
+    }
+}
+
+- (nullable UIViewController *)topmostModalViewControllerInScene:(nullable UIWindowScene *)scene {
+    NSArray<UIWindow *> *windows = [self visibleWindowsInScene:scene includeExcluded:YES];
+    for (UIWindow *w in windows.reverseObjectEnumerator) {
+        UIViewController *root = w.rootViewController;
+        if (!root) continue;
+        UIViewController *top = root;
+        while (top.presentedViewController && !top.presentedViewController.isBeingDismissed) {
+            top = top.presentedViewController;
+        }
+        if (top != root || [top isKindOfClass:[UIAlertController class]]) {
+            return top;
+        }
+    }
+    return nil;
+}
+
+- (NSDictionary *)describeModalViewController:(UIViewController *)vc {
+    if ([vc isKindOfClass:[UIAlertController class]]) {
+        UIAlertController *alert = (UIAlertController *)vc;
+        NSMutableArray *actions = [NSMutableArray array];
+        [alert.actions enumerateObjectsUsingBlock:^(UIAlertAction *act, NSUInteger idx, BOOL *stop) {
+            (void)stop;
+            [actions addObject:@{
+                @"index": @(idx),
+                @"title": act.title ?: @"",
+                @"style": [self alertActionStyleName:act.style],
+                @"enabled": @(act.enabled),
+            }];
+        }];
+        return @{
+            @"present": @YES,
+            @"kind": (alert.preferredStyle == UIAlertControllerStyleActionSheet) ? @"actionSheet" : @"alert",
+            @"className": NSStringFromClass(alert.class) ?: @"UIAlertController",
+            @"title": alert.title ?: @"",
+            @"message": alert.message ?: @"",
+            @"actions": actions,
+        };
+    }
+    return @{
+        @"present": @YES,
+        @"kind": @"viewController",
+        @"className": NSStringFromClass(vc.class) ?: @"UIViewController",
+        @"title": vc.title ?: @"",
+        @"message": @"",
+        @"actions": @[],
+    };
+}
+
+- (NSDictionary *)handleModalWithId:(nullable NSString *)reqId params:(NSDictionary *)params {
+    (void)params;
+    UIWindowScene *scene = [self activeWindowScene];
+    UIViewController *modal = [self topmostModalViewControllerInScene:scene];
+    if (!modal) {
+        return [self okResponseWithId:reqId payload:@{@"present": @NO, @"kind": @"none"}];
+    }
+    return [self okResponseWithId:reqId payload:[self describeModalViewController:modal]];
+}
+
+- (NSDictionary *)handleDismissModalWithId:(nullable NSString *)reqId params:(NSDictionary *)params {
+    UIWindowScene *scene = [self activeWindowScene];
+    UIViewController *modal = [self topmostModalViewControllerInScene:scene];
+    if (!modal) {
+        return [self okResponseWithId:reqId payload:@{@"dismissed": @NO, @"reason": @"no_modal_present"}];
+    }
+    BOOL silent = [params[@"silent"] boolValue];
+    BOOL animated = [params[@"animated"] boolValue];
+    BOOL contains = [params[@"contains"] boolValue];
+    BOOL allowDestructive = [params[@"allowDestructive"] boolValue];
+    NSString *actionTitle = [params[@"actionTitle"] isKindOfClass:[NSString class]] ? params[@"actionTitle"] : nil;
+    NSNumber *actionIndex = [params[@"actionIndex"] isKindOfClass:[NSNumber class]] ? params[@"actionIndex"] : nil;
+
+    NSDictionary *info = [self describeModalViewController:modal];
+    if ([modal isKindOfClass:[UIAlertController class]]) {
+        UIAlertController *alert = (UIAlertController *)modal;
+        UIAlertAction *chosen = nil;
+        if (!silent) {
+            if (actionIndex != nil) {
+                NSInteger idx = actionIndex.integerValue;
+                if (idx >= 0 && (NSUInteger)idx < alert.actions.count && alert.actions[(NSUInteger)idx].enabled) {
+                    chosen = alert.actions[(NSUInteger)idx];
+                }
+            } else if (actionTitle.length > 0) {
+                for (UIAlertAction *act in alert.actions) {
+                    if (!act.enabled || !act.title.length) continue;
+                    BOOL matched = contains ? [act.title containsString:actionTitle] : [act.title isEqualToString:actionTitle];
+                    if (matched) { chosen = act; break; }
+                }
+            } else {
+                for (UIAlertAction *act in alert.actions) {
+                    if (act.enabled && act.style == UIAlertActionStyleCancel) { chosen = act; break; }
+                }
+                if (!chosen) {
+                    for (UIAlertAction *act in alert.actions) {
+                        if (act.enabled && act.style == UIAlertActionStyleDefault) { chosen = act; break; }
+                    }
+                }
+                if (!chosen && allowDestructive) {
+                    for (UIAlertAction *act in alert.actions) {
+                        if (act.enabled) { chosen = act; break; }
+                    }
+                }
+            }
+            if ((actionIndex != nil || actionTitle.length > 0) && !chosen) {
+                return [self errorResponseWithId:reqId code:@"dismiss_modal_failed" message:@"No matching enabled UIAlertAction found."];
+            }
+        }
+
+        __block BOOL handlerInvoked = NO;
+        void (^invokeChosen)(void) = ^{
+            if (!chosen) return;
+            @try {
+                id block = [chosen valueForKey:@"handler"];
+                if (block) {
+                    void (^handler)(UIAlertAction *) = block;
+                    handler(chosen);
+                    handlerInvoked = YES;
+                }
+            } @catch (NSException *exception) {
+                (void)exception;
+            }
+        };
+
+        UIViewController *presenter = alert.presentingViewController;
+        if (presenter) {
+            [presenter dismissViewControllerAnimated:animated completion:invokeChosen];
+        } else {
+            [alert dismissViewControllerAnimated:animated completion:invokeChosen];
+        }
+        return [self okResponseWithId:reqId payload:@{
+            @"dismissed": @YES,
+            @"silent": @(silent),
+            @"selectedAction": chosen ? (chosen.title ?: @"") : @"",
+            @"handlerInvoked": @(handlerInvoked),
+            @"modal": info,
+        }];
+    }
+
+    UIViewController *presenter = modal.presentingViewController;
+    if (presenter) {
+        [presenter dismissViewControllerAnimated:animated completion:nil];
+    } else {
+        [modal dismissViewControllerAnimated:animated completion:nil];
+    }
+    return [self okResponseWithId:reqId payload:@{
+        @"dismissed": @YES,
+        @"silent": @(silent),
+        @"selectedAction": @"",
+        @"handlerInvoked": @NO,
+        @"modal": info,
     }];
 }
 

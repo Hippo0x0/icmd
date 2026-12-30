@@ -2,11 +2,20 @@
 import PackageDescription
 
 let package = Package(
-    name: "iDebugCommandKit",
+    name: "icmd",
     platforms: [
         .iOS(.v13)
     ],
     products: [
+        .library(
+            name: "ICMDKit",
+            targets: ["iDebugCommandKit"]
+        ),
+        .library(
+            name: "ICMDKitObjC",
+            targets: ["iDebugCommandKitObjC"]
+        ),
+        // Backward-compatible aliases for v1.x integrators
         .library(
             name: "iDebugCommandKit",
             targets: ["iDebugCommandKit"]

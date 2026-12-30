@@ -19,7 +19,9 @@ public final class DebugCommandServer: @unchecked Sendable {
         "tap",
         "scroll",
         "setText",
-        "captureScreen"
+        "captureScreen",
+        "modal",
+        "dismissModal"
     ]
 
     private let token: String
@@ -305,6 +307,22 @@ public final class DebugCommandServer: @unchecked Sendable {
                 return errorResponse(id: id, code: "capture_failed", message: error.message)
             }
 
+        case "modal":
+            switch inspectModal() {
+            case .success(let payload):
+                return okResponse(id: id, payload: payload)
+            case .failure(let error):
+                return errorResponse(id: id, code: "modal_failed", message: error.message)
+            }
+
+        case "dismissModal":
+            switch dismissModal(params: params) {
+            case .success(let payload):
+                return okResponse(id: id, payload: payload)
+            case .failure(let error):
+                return errorResponse(id: id, code: "dismiss_modal_failed", message: error.message)
+            }
+
         default:
             guard let result = executeCustomCommand(named: command, params: params) else {
                 return errorResponse(id: id, code: "unknown_command", message: "Unsupported command: \(command)")
@@ -578,6 +596,136 @@ public final class DebugCommandServer: @unchecked Sendable {
         }
     }
 
+    private func inspectModal() -> Result<[String: Any], DebugCommandError> {
+        runOnMain {
+            guard let scene = self.activeWindowScene(),
+                  let modal = self.topmostModalViewController(in: scene) else {
+                return .success(["present": false, "kind": "none"])
+            }
+            return .success(self.describeModal(modal))
+        }
+    }
+
+    private func dismissModal(params: [String: Any]) -> Result<[String: Any], DebugCommandError> {
+        let silent = params["silent"] as? Bool ?? false
+        let animated = params["animated"] as? Bool ?? false
+        let contains = params["contains"] as? Bool ?? false
+        let allowDestructive = params["allowDestructive"] as? Bool ?? false
+        let actionTitle = params["actionTitle"] as? String
+        let actionIndex = params["actionIndex"] as? Int
+
+        return runOnMain {
+            guard let scene = self.activeWindowScene(),
+                  let modal = self.topmostModalViewController(in: scene) else {
+                return .success(["dismissed": false, "reason": "no_modal_present"])
+            }
+            let info = self.describeModal(modal)
+            if let alert = modal as? UIAlertController {
+                var chosen: UIAlertAction?
+                if !silent {
+                    if let idx = actionIndex {
+                        if idx >= 0, idx < alert.actions.count, alert.actions[idx].isEnabled {
+                            chosen = alert.actions[idx]
+                        }
+                    } else if let title = actionTitle, !title.isEmpty {
+                        chosen = alert.actions.first { act in
+                            guard act.isEnabled, let t = act.title, !t.isEmpty else { return false }
+                            return contains ? t.contains(title) : (t == title)
+                        }
+                    } else {
+                        chosen = alert.actions.first { $0.isEnabled && $0.style == .cancel }
+                            ?? alert.actions.first { $0.isEnabled && $0.style == .default }
+                            ?? (allowDestructive ? alert.actions.first { $0.isEnabled } : nil)
+                    }
+                    if (actionIndex != nil || (actionTitle?.isEmpty == false)) && chosen == nil {
+                        return .failure(DebugCommandError(message: "No matching enabled UIAlertAction found."))
+                    }
+                }
+                let completion: () -> Void = {
+                    guard let chosen else { return }
+                    typealias AlertHandler = @convention(block) (UIAlertAction) -> Void
+                    if let raw = chosen.value(forKey: "handler") {
+                        let block = unsafeBitCast(raw as AnyObject, to: AlertHandler.self)
+                        block(chosen)
+                    }
+                }
+                if let presenter = alert.presentingViewController {
+                    presenter.dismiss(animated: animated, completion: completion)
+                } else {
+                    alert.dismiss(animated: animated, completion: completion)
+                }
+                return .success([
+                    "dismissed": true,
+                    "silent": silent,
+                    "selectedAction": chosen?.title ?? "",
+                    "modal": info
+                ])
+            }
+            if let presenter = modal.presentingViewController {
+                presenter.dismiss(animated: animated, completion: nil)
+            } else {
+                modal.dismiss(animated: animated, completion: nil)
+            }
+            return .success([
+                "dismissed": true,
+                "silent": silent,
+                "selectedAction": "",
+                "modal": info
+            ])
+        }
+    }
+
+    @MainActor
+    private func topmostModalViewController(in scene: UIWindowScene) -> UIViewController? {
+        for window in visibleWindows(in: scene, includeExcludedWindows: true).reversed() {
+            guard let root = window.rootViewController else { continue }
+            var top = root
+            while let presented = top.presentedViewController, !presented.isBeingDismissed {
+                top = presented
+            }
+            if top !== root || top is UIAlertController {
+                return top
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    private func describeModal(_ vc: UIViewController) -> [String: Any] {
+        if let alert = vc as? UIAlertController {
+            let actions: [[String: Any]] = alert.actions.enumerated().map { idx, act in
+                let style: String
+                switch act.style {
+                case .cancel: style = "cancel"
+                case .destructive: style = "destructive"
+                default: style = "default"
+                }
+                return [
+                    "index": idx,
+                    "title": act.title ?? "",
+                    "style": style,
+                    "enabled": act.isEnabled
+                ]
+            }
+            return [
+                "present": true,
+                "kind": alert.preferredStyle == .actionSheet ? "actionSheet" : "alert",
+                "className": NSStringFromClass(type(of: alert)),
+                "title": alert.title ?? "",
+                "message": alert.message ?? "",
+                "actions": actions
+            ]
+        }
+        return [
+            "present": true,
+            "kind": "viewController",
+            "className": NSStringFromClass(type(of: vc)),
+            "title": vc.title ?? "",
+            "message": "",
+            "actions": []
+        ]
+    }
+
     private func applicationStateDescription() -> String {
         if Thread.isMainThread {
             return runOnMainActor {
@@ -773,8 +921,16 @@ public final class DebugCommandServer: @unchecked Sendable {
             return .success("becomeFirstResponder")
         }
 
+        var cursor: UIView? = target.view
+        while let current = cursor {
+            if current.accessibilityActivate() {
+                return .success("accessibilityActivate")
+            }
+            cursor = current.superview
+        }
+
         return .failure(DebugCommandError(
-            message: "The matched view is not actionable. Use viewTree to pick a control or table/collection row."
+            message: "The matched view is not actionable. Use viewTree to pick a control, cell, or accessible view."
         ))
     }
 

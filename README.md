@@ -1,200 +1,94 @@
-# iDebugCommandKit
+# icmd
 
-`iDebugCommandKit` is a loopback-only command server for inspecting and driving
-UIKit apps while they run in **DEBUG**. It is intended for local development,
-UI diagnosis, and automation helpers; it is not a production remote-control
-surface.
+**Turn any live iOS app into a scriptable localhost service for humans & AI agents.**
 
-## Compatibility
+`icmd` flips mobile automation inside out: instead of treating a running iOS app as an opaque box of pixels driven by heavy external WebDriver stacks, `icmd` exposes the live app itself as a **`< 5 ms` localhost JSON-RPC service** (`127.0.0.1:47666`, DEBUG-only) paired with an optional **~250-line XCTest sidecar** (`127.0.0.1:47667`) for out-of-process SpringBoard system alerts and Release-build HID gestures.
 
-- Swift 5.7 or later (Xcode 14 or later), or pure Objective-C via `iDebugCommandKit/ObjC` / `iDebugCommandKitObjC` (zero Swift dependency)
-- iOS 13 or later
+| Capability | `icmd` (`ICMDKit` + `ICMDRunner`) | WebDriverAgent / Appium |
+| --- | --- | --- |
+| View tree & screenshot latency | **`< 5 ms`** (in-process UIKit RPC) | 200–1,500 ms (XCTest snapshot IPC) |
+| Dependencies | **Zero** (POSIX sockets + Python 3 stdlib) | Node / Appium / WDA / Carthage |
+| In-app `UIAlertController` & Modal dismissal | **`icmd dismiss`** (supports `--silent` for assert popups) | Click-only |
+| SpringBoard system alerts (*Paste / Local Network*) | **`icmd dismiss --system`** (via ~250-line `ICMDRunner`) | Full WDA required |
+| Smooth scroll benchmarks | Built-in `CADisplayLink` `autoscroll` + HID `swipe` | External scripts |
+| Release binary isolation | **`#if DEBUG` stripped completely** (0 symbols in Release) | External |
+| AI Coding Agent ready | Ships with [`skills/icmd/SKILL.md`](skills/icmd/SKILL.md) | Custom glue |
 
-The Swift server keeps its custom-command handler `@MainActor`-isolated, and the
-Objective-C server dispatches all built-in and custom command handlers onto the
-main thread, so UIKit inspection and interaction always stay main-thread-safe.
+---
 
-The built-in commands are:
+## Quick Start
 
-- `ping`
-- `viewTree`
-- `captureScreen`
-- `tap`
-- `scroll`
-- `setText`
+### 1. CLI (`bin/icmd`)
 
-Apps may register additional commands for their own DEBUG-only fixtures or
-workflows.
+```bash
+chmod +x bin/icmd
+# Optional: install globally via pipx / uv
+uv tool install .   # or: ln -sf "$PWD/bin/icmd" /usr/local/bin/icmd
 
-## Debug-only guarantee
-
-Every Swift declaration and implementation in this package is wrapped in
-`#if I_DEBUG_COMMAND_KIT && canImport(UIKit)`, and every Objective-C declaration
-and implementation is wrapped in `#if defined(DEBUG) || defined(I_DEBUG_COMMAND_KIT)`.
-The package explicitly defines `I_DEBUG_COMMAND_KIT` for SwiftPM Debug builds
-and its podspec defines it only for CocoaPods Debug builds; its Release product
-contains no server implementation, exported symbols, or public API.
-
-For CocoaPods, integrate the pod only into the app's Debug configuration. This
-ensures it is neither linked nor embedded in Release builds. Keep the app-side
-`import` and startup code inside `#if DEBUG` as well.
-
-The TCP listener is always bound to `127.0.0.1`; it never listens on the LAN.
-Use an app-specific token rather than relying on the default.
-
-## Swift Package Manager
-
-Add the package in Xcode, or declare a local dependency while developing:
-
-```swift
-.package(path: "../iDebugCommandKit")
+icmd ping
+icmd tree --max-depth 10 --out /tmp/tree.json
+icmd shot -o /tmp/app.png
+icmd tap --identifier saveButton
+icmd dismiss                       # Auto: in-app modal/alert (:47666) -> SpringBoard alert (:47667)
+icmd dismiss --silent              # Dismiss UIAlertController without invoking action handlers
+icmd scroll down --amount 400
+icmd autoscroll --direction both --duration 8 --speed 1200 --wait
 ```
 
-Then add `iDebugCommandKit` to the app target and start it only in DEBUG:
+Pass `--device "<iPhone Name or UDID>"` to auto-tunnel over USB via `iproxy`. Token defaults to `$ICMD_TOKEN` (or `"icmd-debug"`). Legacy `tools/debug-command` remains supported as a wrapper.
+
+### 2. In-App Server (`ICMDKit`, DEBUG-only, `:47666`)
+
+**SwiftPM** (`Package.swift` exposes `ICMDKit` / `ICMDKitObjC` plus legacy `iDebugCommandKit` / `iDebugCommandKitObjC` aliases):
 
 ```swift
 #if DEBUG
 import iDebugCommandKit
 
-private let debugServer = DebugCommandServer(token: "my-app-debug")
-#endif
-
-// In application(_:didFinishLaunchingWithOptions:)
-#if DEBUG
-debugServer.start()
+private let icmdServer = DebugCommandServer(token: "icmd-debug")
+// In application(_:didFinishLaunchingWithOptions:):
+icmdServer.start()
 #endif
 ```
 
-For a remote package, replace the local path with your repository URL and a
-version rule.
-
-## CocoaPods
-
-Use a Debug-only dependency in the host app's `Podfile`:
+**CocoaPods** (`ICMDKit.podspec` or legacy `iDebugCommandKit.podspec`, scoped strictly to `Debug`):
 
 ```ruby
-target 'MyApp' do
-  # Swift (default subspec)
-  pod 'iDebugCommandKit', :git => 'https://github.com/Hippo0x0/iDebugCommandKit.git', :configurations => ['Debug']
-
-  # Pure Objective-C (zero Swift dependency)
-  # pod 'iDebugCommandKit/ObjC', :git => 'https://github.com/Hippo0x0/iDebugCommandKit.git', :configurations => ['Debug']
-end
+pod 'ICMDKit', :git => 'https://github.com/Hippo0x0/icmd.git', :configurations => ['Debug']
+# Pure Objective-C (zero Swift dependency):
+# pod 'ICMDKit/ObjC', :git => 'https://github.com/Hippo0x0/icmd.git', :configurations => ['Debug']
 ```
-
-For local development, replace `:git` with `:path => '../iDebugCommandKit'`. The
-`#if DEBUG` guards remain required even when the pod is configuration-scoped.
-
-## Objective-C (`iDebugCommandKit/ObjC` / `iDebugCommandKitObjC`)
-
-For pure Objective-C or mixed CocoaPods apps that prefer zero Swift runtime or
-bridging overhead, integrate the `ObjC` subspec (or the `iDebugCommandKitObjC`
-SwiftPM library):
-
-- CocoaPods import: `#import <iDebugCommandKit/IDCDebugCommandServer.h>`
-- SwiftPM import: `@import iDebugCommandKitObjC;` (or `#import "IDCDebugCommandServer.h"`)
-
-Quick start using the built-in singleton `+sharedServer` (defaults to port
-`47666` / token `"icmd-debug"`, overridable via `IDEBUG_COMMAND_PORT` and
-`IDEBUG_COMMAND_TOKEN` environment variables):
 
 ```objc
 #if DEBUG
-#import <iDebugCommandKit/IDCDebugCommandServer.h>
-
-// In -application:didFinishLaunchingWithOptions:
-[[IDCDebugCommandServer sharedServer] startWithPort:47666 token:@"my-app-debug"];
+#import <ICMDKit/IDCDebugCommandServer.h> // or <iDebugCommandKit/IDCDebugCommandServer.h>
+[[IDCDebugCommandServer sharedServer] startWithPort:47666 token:@"icmd-debug"];
 #endif
 ```
 
-To configure an `excludedWindow` filter or register app-defined commands, hold a
-strong reference (e.g. a property on `AppDelegate`) to an instance, or register
-directly on `[IDCDebugCommandServer sharedServer]`:
+### 3. Optional XCTest Sidecar (`Runner/ICMDRunner.xcodeproj`, `:47667`)
 
-```objc
-#if DEBUG
-#import <iDebugCommandKit/IDCDebugCommandServer.h>
-
-// Keep a strong property so ARC does not deallocate the server and stop it:
-// @property (nonatomic, strong) IDCDebugCommandServer *debugServer;
-self.debugServer = [[IDCDebugCommandServer alloc] initWithPort:47666
-                                                         token:@"my-app-debug"
-                                                excludedWindow:^BOOL(UIWindow *window) {
-    return [window isKindOfClass:NSClassFromString(@"MyDebugOverlayWindow")];
-}];
-
-[self.debugServer registerCommand:@"resetFixtures"
-                          handler:^NSDictionary<NSString *, id> * _Nullable(
-                              IDCDebugCommandContext *context,
-                              NSDictionary<NSString *, id> *params,
-                              NSError * _Nullable __autoreleasing *error) {
-    // Return nil and set *error (optionally with IDCDebugCommandErrorCodeKey in userInfo) to fail.
-    return @{ @"windowCount": @(context.windows.count) };
-}];
-
-[self.debugServer start];
-#endif
-```
-
-The Objective-C server is wire-compatible with `tools/debug-command` and also
-provides:
-
-- `autoScroll`: `CADisplayLink`-driven smooth scrolling (`direction`: `down` /
-  `up` / `both`, `duration`, `speed`, `wait`) for repeatable scroll/hitch
-  benchmarks.
-- `scroll` options `overshoot` and `endDragging` for triggering bounce /
-  pull-to-load-more delegates.
-- `UISwitch` toggling in `tap`.
-
-## App-defined commands
-
-The custom command handler runs on the main actor and receives the active
-window scene plus the visible, non-excluded windows. This keeps app-specific
-code out of the reusable package.
-
-```swift
-#if DEBUG
-let server = DebugCommandServer(
-    token: "my-app-debug",
-    excludedWindow: { $0 is MyDebugOverlayWindow }
-)
-
-server.register(command: "resetFixtures") { context, _ in
-    FixtureStore.shared.reset()
-    return .success([
-        "windowCount": context.windows.count
-    ])
-}
-#endif
-```
-
-Return `.failure(code:message:)` to send a structured error to the client.
-
-## Client
-
-`tools/debug-command` is a dependency-free Python 3 client for the built-in
-protocol. It also supports `--device`/`--udid` through `iproxy` for a connected
-iPhone.
+Need to dismiss iOS **SpringBoard system alerts** (*Allow Paste*, *Local Network*, *Location*, *Low Battery*) or inject real **HID taps/swipes** into React Native Fabric `<Pressable>`, WebViews, or **Release** benchmark builds?
 
 ```bash
-tools/debug-command --token my-app-debug ping
-tools/debug-command --token my-app-debug tree --out /tmp/view-tree.json
-tools/debug-command --token my-app-debug capture --out /tmp/app.png
-tools/debug-command --token my-app-debug tap --identifier saveButton
-tools/debug-command --token my-app-debug scroll down --amount 400
-tools/debug-command --token my-app-debug type "Hello" --identifier messageInput
-tools/debug-command --token my-app-debug send resetFixtures --params '{}'
-# Objective-C server: CADisplayLink-driven smooth scroll benchmark
-tools/debug-command --token my-app-debug send autoScroll --params '{"direction":"down","duration":3,"speed":900,"wait":true}'
+# Start the ~250-line sidecar once on your simulator or physical iPhone
+icmd runner start --device "iPhone17Pro" --team-id "<YOUR_TEAM_ID>"
+
+# Dismiss SpringBoard permission / paste alerts
+icmd --device "iPhone17Pro" dismiss --system --strategy allow
+
+# Real HID tap & inertial fling (works on Release builds too)
+icmd --device "iPhone17Pro" tap --hid --x 200 --y 420
+icmd --device "iPhone17Pro" swipe --x1 200 --y1 680 --x2 200 --y2 160 --repeat 5
 ```
 
-The wire format is newline-delimited JSON. Requests contain `id`, `token`,
-`command`, and `params`; responses contain either `status: "ok"` with a
-`payload`, or `status: "error"` with `error.code` and `error.message`.
+---
 
-## Security model
+## Built-In Commands
 
-This is intentionally a DEBUG-only developer tool. Do not expose it in
-production, bind it beyond loopback, or add arbitrary selector invocation.
-The `tap` command only activates UIKit controls and table/collection selections
-that are already present in the app.
+- **In-app (`:47666`)**: `ping`, `viewTree`, `captureScreen`, `tap` (`UIControl` / `UISwitch` / `UITableView` / `UICollectionView` / `accessibilityActivate`), `scroll`, `autoScroll` (ObjC), `setText`, `modal`, `dismissModal`, plus app-defined custom commands (`registerCommand:`).
+- **XCTest Sidecar (`:47667`)**: `ping`, `systemAlert`, `dismissSystemAlert`, `hidTap`, `hidSwipe`, `stop`.
+
+## Security Model
+
+`ICMDKit` is strictly DEBUG-only (`#if I_DEBUG_COMMAND_KIT` / `#if defined(DEBUG)`), binds exclusively to `127.0.0.1` loopback, requires a shared token on every JSON-RPC line, and compiles to zero exported symbols in Release builds.

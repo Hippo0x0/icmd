@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""icmd — Turn any live iOS app into a scriptable localhost service for humans & AI agents."""
+
+import argparse
+import base64
+import contextlib
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import time
+import uuid
+
+DEFAULT_PORT = 47666
+DEFAULT_RUNNER_PORT = 47667
+
+
+def default_token():
+    return (
+        os.environ.get("ICMD_TOKEN")
+        or os.environ.get("IDEBUG_COMMAND_TOKEN")
+        or "icmd-debug"
+    )
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        prog="icmd",
+        description="Control a live iOS app over localhost RPC (:47666) and optional XCTest sidecar (:47667).",
+    )
+    parser.add_argument("--token", default=default_token(), help="Auth token (default: $ICMD_TOKEN or icmd-debug).")
+    parser.add_argument("--device", help="Physical device name, CoreDevice ID, hardware UDID, or serial.")
+    parser.add_argument("--udid", help="Physical hardware UDID for iproxy.")
+    parser.add_argument("--host", default="127.0.0.1", help="Host for simulator/direct mode.")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="In-app RPC port (default: 47666).")
+    parser.add_argument("--runner-port", type=int, default=DEFAULT_RUNNER_PORT, help="XCTest sidecar port (default: 47667).")
+    parser.add_argument("--timeout", type=float, default=8.0)
+    parser.add_argument("--expected-bundle-id", help="Optional bundle identifier assertion on physical device.")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ping = sub.add_parser("ping", help="Check in-app RPC (or --runner XCTest sidecar) reachability.")
+    p_ping.add_argument("--runner", action="store_true", help="Ping the XCTest sidecar (:47667) instead.")
+
+    tree = sub.add_parser("tree", help="Dump the visible UIKit view tree as JSON.")
+    tree.add_argument("--out", help="Output JSON path (stdout when omitted).")
+    tree.add_argument("--max-depth", type=int, default=8)
+    tree.add_argument("--include-hidden", action="store_true")
+
+    for name in ("shot", "capture"):
+        cap = sub.add_parser(name, help="Capture the foreground app screen as PNG.")
+        cap.add_argument("-o", "--out", required=True, help="Output PNG path.")
+        cap.add_argument("--include-excluded-windows", action="store_true")
+        cap.add_argument("--before-updates", action="store_true")
+
+    tap = sub.add_parser("tap", help="Tap a view by point/query (or --hid via XCTest sidecar).")
+    add_query_arguments(tap)
+    add_coordinate_arguments(tap)
+    tap.add_argument("--hid", action="store_true", help="Inject real HID touch via XCTest sidecar (:47667).")
+    tap.add_argument("--bundle-id", help="Target app bundle ID for --hid query taps.")
+
+    scroll = sub.add_parser("scroll", help="Scroll a visible UIScrollView.")
+    scroll.add_argument("direction", choices=["up", "down", "left", "right"])
+    scroll.add_argument("--amount", type=float, default=360)
+    scroll.add_argument("--animated", action="store_true")
+    scroll.add_argument("--overshoot", type=float, default=0)
+    scroll.add_argument("--end-dragging", action="store_true")
+    add_query_arguments(scroll)
+    add_coordinate_arguments(scroll)
+
+    auto = sub.add_parser("autoscroll", help="CADisplayLink smooth scroll benchmark (ObjC server).")
+    auto.add_argument("--direction", choices=["down", "up", "both"], default="both")
+    auto.add_argument("--duration", type=float, default=8.0)
+    auto.add_argument("--speed", type=float, default=900.0)
+    auto.add_argument("--wait", action="store_true")
+    add_query_arguments(auto)
+    add_coordinate_arguments(auto)
+
+    swipe = sub.add_parser("swipe", help="Inject system HID swipe/fling via XCTest sidecar (:47667).")
+    swipe.add_argument("--x1", type=float, required=True)
+    swipe.add_argument("--y1", type=float, required=True)
+    swipe.add_argument("--x2", type=float, required=True)
+    swipe.add_argument("--y2", type=float, required=True)
+    swipe.add_argument("--duration", type=float, default=0.08)
+    swipe.add_argument("--repeat", type=int, default=1)
+    swipe.add_argument("--interval", type=float, default=0.8)
+
+    tt = sub.add_parser("type", help="Set text in the focused or matched text input.")
+    tt.add_argument("text")
+    add_query_arguments(tt, include_text=False)
+
+    mod = sub.add_parser("modal", help="Inspect current in-app modal/alert or SpringBoard system alert.")
+    mod.add_argument("--system", action="store_true", help="Inspect SpringBoard system alert via XCTest sidecar.")
+
+    dis = sub.add_parser("dismiss", help="Dismiss in-app UIAlertController/Modal or SpringBoard system alert.")
+    dis.add_argument("--button", help="Exact/substring button title to select.")
+    dis.add_argument("--index", type=int, help="UIAlertAction index (in-app alert).")
+    dis.add_argument("--contains", action="store_true")
+    dis.add_argument("--silent", action="store_true", help="Dismiss in-app alert without running action handler.")
+    dis.add_argument("--allow-destructive", action="store_true")
+    dis.add_argument("--strategy", choices=["allow", "deny"], default="allow", help="System alert button strategy.")
+    dis.add_argument("--fallback-first", action="store_true", help="Tap first system alert button if no rule matches.")
+    dis.add_argument("--in-app", action="store_true", help="Only dismiss in-app modal (:47666).")
+    dis.add_argument("--system", action="store_true", help="Only dismiss SpringBoard system alert (:47667).")
+
+    send = sub.add_parser("send", help="Send an app-defined or raw JSON-RPC command.")
+    send.add_argument("name")
+    send.add_argument("--params", default="{}")
+    send.add_argument("--runner", action="store_true", help="Send to XCTest sidecar (:47667).")
+
+    run_p = sub.add_parser("runner", help="Manage the lightweight XCTest sidecar (Runner/ICMDRunner.xcodeproj).")
+    run_p.add_argument("action", choices=["start", "stop"])
+    run_p.add_argument("--destination", help="xcodebuild -destination string (e.g. 'id=<UDID>' or 'platform=iOS Simulator,name=iPhone 17').")
+    run_p.add_argument("--team-id", help="Optional Apple DEVELOPMENT_TEAM for physical device signing.")
+
+    return parser.parse_args()
+
+
+def add_query_arguments(parser, include_text=True):
+    if include_text:
+        parser.add_argument("--text", help="Match visible text.")
+    parser.add_argument("--identifier", help="Match accessibilityIdentifier.")
+    parser.add_argument("--label", help="Match accessibilityLabel.")
+    parser.add_argument("--type", help="Match UIKit view class name.")
+    parser.add_argument("--contains", action="store_true")
+
+
+def add_coordinate_arguments(parser):
+    parser.add_argument("--x", type=float)
+    parser.add_argument("--y", type=float)
+    parser.add_argument("--pixels", action="store_true")
+
+
+def resolve_udid(device_name_or_id):
+    if not device_name_or_id:
+        return None
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+        json_path = tf.name
+    try:
+        subprocess.run(
+            ["xcrun", "devicectl", "list", "devices", "--json-output", json_path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+        )
+        with open(json_path, "r", encoding="utf-8") as h:
+            payload = json.load(h)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(json_path)
+
+    for dev in payload.get("result", {}).get("devices", []):
+        props = dev.get("deviceProperties", {})
+        hw = dev.get("hardwareProperties", {})
+        if device_name_or_id in {props.get("name"), dev.get("identifier"), hw.get("udid"), hw.get("serialNumber")}:
+            udid = hw.get("udid")
+            if not udid:
+                raise SystemExit(f"Device {device_name_or_id!r} has no hardware UDID.")
+            return udid
+    raise SystemExit(f"Could not find device {device_name_or_id!r} in devicectl list devices.")
+
+
+def find_free_local_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@contextlib.contextmanager
+def connect_port(args, remote_port, expected_bundle_id=None):
+    udid = args.udid or resolve_udid(args.device)
+    if not udid:
+        yield args.host, remote_port
+        return
+    local_port = find_free_local_port()
+    proc = subprocess.Popen(
+        ["iproxy", "-u", udid, f"{local_port}:{remote_port}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        wait_for_server("127.0.0.1", local_port, args.token, min(args.timeout, 4.0), expected_bundle_id)
+        yield "127.0.0.1", local_port
+    finally:
+        proc.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2)
+        if proc.poll() is None:
+            proc.kill()
+
+
+def wait_for_server(host, port, token, timeout, expected_bundle_id):
+    deadline = time.time() + timeout
+    last_err = None
+    while time.time() < deadline:
+        try:
+            payload = send_once(host, port, token, "ping", {}, min(1.0, timeout))
+            if expected_bundle_id and payload.get("bundleIdentifier") != expected_bundle_id:
+                last_err = f"unexpected bundleIdentifier: {payload}"
+            else:
+                return
+        except Exception as err:
+            last_err = err
+        time.sleep(0.12)
+    raise RuntimeError(f"Timed out waiting for server at {host}:{port}: {last_err}")
+
+
+def send_once(host, port, token, command, params, timeout):
+    req = {"id": str(uuid.uuid4()), "token": token, "command": command, "params": params}
+    data = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(data)
+        chunks, total = [], 0
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if b"\n" in chunk:
+                break
+            if total > 80 * 1024 * 1024:
+                raise RuntimeError("Response exceeded 80 MB.")
+        if not chunks:
+            raise RuntimeError("No response received.")
+        raw = b"".join(chunks).split(b"\n", 1)[0]
+    parsed = json.loads(raw.decode("utf-8"))
+    if parsed.get("status") != "ok":
+        e = parsed.get("error") or {}
+        raise RuntimeError(f"{e.get('code', 'error')}: {e.get('message', parsed)}")
+    return parsed.get("payload") or {}
+
+
+def send_cmd(host, port, token, command, params, timeout):
+    deadline = time.time() + timeout
+    last_err = None
+    while time.time() < deadline:
+        try:
+            return send_once(host, port, token, command, params, min(2.5, timeout))
+        except (ConnectionResetError, BrokenPipeError, socket.timeout, TimeoutError, OSError) as err:
+            last_err = err
+            time.sleep(0.15)
+    raise SystemExit(f"Command {command!r} failed: {last_err}")
+
+
+def query_params(args):
+    params = {"contains": getattr(args, "contains", False)}
+    for k in ("text", "identifier", "label", "type"):
+        v = getattr(args, k, None)
+        if v:
+            params[k] = v
+    return params
+
+
+def coord_params(args, params):
+    if getattr(args, "x", None) is None and getattr(args, "y", None) is None:
+        return
+    if args.x is None or args.y is None:
+        raise SystemExit("Both --x and --y are required.")
+    params["x"] = args.x
+    params["y"] = args.y
+    params["coordinateSpace"] = "pixels" if getattr(args, "pixels", False) else "points"
+
+
+def main():
+    args = parse_args()
+
+    if args.command == "runner":
+        if args.action == "stop":
+            with connect_port(args, args.runner_port) as (h, p):
+                print(json.dumps(send_cmd(h, p, args.token, "stop", {}, args.timeout), indent=2))
+            return
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        proj = os.path.join(repo_root, "Runner", "ICMDRunner.xcodeproj")
+        dest = args.destination
+        if not dest:
+            udid = args.udid or resolve_udid(args.device)
+            if not udid:
+                raise SystemExit("Provide --device/--udid or --destination for `icmd runner start`.")
+            dest = f"id={udid}"
+        cmd = [
+            "xcodebuild", "test",
+            "-project", proj,
+            "-scheme", "ICMDRunner",
+            "-destination", dest,
+            f"TEST_RUNNER_ICMD_RUNNER_PORT={args.runner_port}",
+            f"TEST_RUNNER_ICMD_RUNNER_TOKEN={args.token}",
+        ]
+        if args.team_id:
+            cmd.append(f"DEVELOPMENT_TEAM={args.team_id}")
+        raise SystemExit(subprocess.call(cmd))
+
+    if args.command == "dismiss":
+        in_app_params = {
+            "silent": args.silent,
+            "contains": args.contains,
+            "allowDestructive": args.allow_destructive,
+        }
+        if args.button:
+            in_app_params["actionTitle"] = args.button
+        if args.index is not None:
+            in_app_params["actionIndex"] = args.index
+
+        sys_params = {
+            "strategy": args.strategy,
+            "contains": args.contains,
+            "fallbackFirst": args.fallback_first,
+        }
+        if args.button:
+            sys_params["button"] = args.button
+
+        if args.system:
+            with connect_port(args, args.runner_port) as (h, p):
+                print(json.dumps(send_cmd(h, p, args.token, "dismissSystemAlert", sys_params, args.timeout), indent=2, ensure_ascii=False))
+            return
+
+        # Try in-app first (:47666); fallback to XCTest sidecar (:47667) if auto mode
+        in_app_err = None
+        try:
+            with connect_port(args, args.port, args.expected_bundle_id) as (h, p):
+                res = send_cmd(h, p, args.token, "dismissModal", in_app_params, args.timeout)
+                if res.get("dismissed") or args.in_app:
+                    print(json.dumps({"layer": "in-app", **res}, indent=2, ensure_ascii=False))
+                    return
+        except Exception as err:
+            in_app_err = str(err)
+            if args.in_app:
+                raise SystemExit(in_app_err)
+
+        try:
+            with connect_port(args, args.runner_port) as (h, p):
+                res = send_cmd(h, p, args.token, "dismissSystemAlert", sys_params, args.timeout)
+                print(json.dumps({"layer": "xctest-sidecar", **res}, indent=2, ensure_ascii=False))
+                return
+        except Exception as err:
+            print(json.dumps({
+                "dismissed": False,
+                "reason": "no_modal_or_runner_unavailable",
+                "inAppError": in_app_err,
+                "runnerError": str(err),
+            }, indent=2, ensure_ascii=False))
+            return
+
+    if args.command == "swipe":
+        params = {
+            "x1": args.x1, "y1": args.y1, "x2": args.x2, "y2": args.y2,
+            "duration": args.duration, "repeat": args.repeat, "interval": args.interval,
+        }
+        with connect_port(args, args.runner_port) as (h, p):
+            print(json.dumps(send_cmd(h, p, args.token, "hidSwipe", params, args.timeout), indent=2, ensure_ascii=False))
+        return
+
+    if args.command == "tap" and args.hid:
+        params = {}
+        if args.x is not None and args.y is not None:
+            params["x"], params["y"] = args.x, args.y
+        if args.bundle_id:
+            params["bundleId"] = args.bundle_id
+        if args.text:
+            params["text"] = args.text
+        if args.label:
+            params["label"] = args.label
+        with connect_port(args, args.runner_port) as (h, p):
+            print(json.dumps(send_cmd(h, p, args.token, "hidTap", params, args.timeout), indent=2, ensure_ascii=False))
+        return
+
+    use_runner = (args.command in ("ping", "send") and getattr(args, "runner", False)) or (
+        args.command == "modal" and args.system
+    )
+    target_port = args.runner_port if use_runner else args.port
+    expected_bid = None if use_runner else args.expected_bundle_id
+
+    with connect_port(args, target_port, expected_bid) as (host, port):
+        if args.command == "ping":
+            payload = send_cmd(host, port, args.token, "ping", {}, args.timeout)
+        elif args.command == "modal":
+            rpc = "systemAlert" if args.system else "modal"
+            payload = send_cmd(host, port, args.token, rpc, {}, args.timeout)
+        elif args.command == "tree":
+            payload = send_cmd(host, port, args.token, "viewTree", {"maxDepth": args.max_depth, "includeHidden": args.include_hidden}, args.timeout)
+            text = json.dumps(payload, indent=2, ensure_ascii=False)
+            if args.out:
+                p = os.path.abspath(args.out)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(text + "\n")
+                print(p)
+            else:
+                print(text)
+            return
+        elif args.command in ("shot", "capture"):
+            payload = send_cmd(host, port, args.token, "captureScreen", {
+                "includeExcludedWindows": args.include_excluded_windows,
+                "afterScreenUpdates": not args.before_updates,
+            }, args.timeout)
+            p = os.path.abspath(args.out)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(base64.b64decode(payload["pngBase64"]))
+            print(p)
+            return
+        elif args.command == "tap":
+            params = query_params(args)
+            coord_params(args, params)
+            payload = send_cmd(host, port, args.token, "tap", params, args.timeout)
+        elif args.command == "scroll":
+            params = query_params(args)
+            params.update(direction=args.direction, amount=args.amount, animated=args.animated,
+                          overshoot=args.overshoot, endDragging=args.end_dragging)
+            coord_params(args, params)
+            payload = send_cmd(host, port, args.token, "scroll", params, args.timeout)
+        elif args.command == "autoscroll":
+            params = query_params(args)
+            params.update(direction=args.direction, duration=args.duration, speed=args.speed, wait=args.wait)
+            coord_params(args, params)
+            payload = send_cmd(host, port, args.token, "autoScroll", params, max(args.timeout, args.duration + 6.0))
+        elif args.command == "type":
+            params = query_params(args)
+            params["text"] = args.text
+            payload = send_cmd(host, port, args.token, "setText", params, args.timeout)
+        elif args.command == "send":
+            params = json.loads(args.params)
+            if not isinstance(params, dict):
+                raise SystemExit("--params must be a JSON object.")
+            payload = send_cmd(host, port, args.token, args.name, params, args.timeout)
+        else:
+            raise SystemExit(f"Unsupported command: {args.command}")
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
