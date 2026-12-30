@@ -83,19 +83,23 @@ pod 'ICMDKit', :git => 'https://github.com/Hippo0x0/icmd.git', :configurations =
 Need to dismiss iOS **SpringBoard system alerts** (*Allow Paste*, *Local Network*, *Location*, *Low Battery*) or inject real **HID taps/swipes** into React Native Fabric `<Pressable>`, WebViews, or **Release** benchmark builds?
 
 ```bash
-# Start the ~250-line sidecar once on your simulator or physical iPhone
+# Physical iPhone (requires --team-id for signing; auto-resolves via devicectl & tunnels over USB iproxy)
 icmd runner start --device "iPhone17Pro" --team-id "<YOUR_TEAM_ID>"
+
+# iOS Simulator (no --team-id needed; auto-resolves via simctl & connects directly to 127.0.0.1)
+icmd runner start --device "iPhone 17"
 
 # Dismiss SpringBoard permission / paste alerts
 icmd --device "iPhone17Pro" dismiss --system --strategy allow
 
-# Real HID tap, inertial fling, system screenshot, Home & cross-app lifecycle
+# Real HID tap, velocity-aware swipe, fast 1x JPEG / full-res system screenshot, Home & cross-app lifecycle
 icmd --device "iPhone17Pro" tap --hid --x 200 --y 420
-icmd --device "iPhone17Pro" swipe --x1 200 --y1 680 --x2 200 --y2 160 --repeat 5
-icmd --device "iPhone17Pro" shot --system -o /tmp/system.png
+icmd --device "iPhone17Pro" swipe --x1 200 --y1 680 --x2 200 --y2 160 --duration 0.25 --repeat 5
+icmd --device "iPhone17Pro" shot --system --scale 1.0 -o /tmp/system.jpg
 icmd --device "iPhone17Pro" home
 icmd --device "iPhone17Pro" app activate com.example.app
 icmd --device "iPhone17Pro" send --runner listCommands
+icmd --device "iPhone17Pro" runner stop
 ```
 
 Both channels support custom commands:
