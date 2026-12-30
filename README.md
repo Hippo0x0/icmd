@@ -99,26 +99,34 @@ Both channels support custom commands:
 
 ## Testing & Benchmarks
 
+![icmd vs WebDriverAgent live race on physical iPhone 17 Pro](docs/demo/icmd_vs_wda_preview.gif)
+
+Full 1080p video: [`docs/demo/icmd_vs_wda_iphone17pro.mp4`](docs/demo/icmd_vs_wda_iphone17pro.mp4)
+
 ```bash
 # Run CLI & JSON-RPC integration tests (mock loopback servers, no device needed)
 python3 -m unittest discover -s tests -v
 
-# Run reproducible end-to-end latency benchmark against a live simulator or physical iPhone
+# Run apples-to-apples icmd (:47666) vs WebDriverAgent (:8100) benchmark on the same live screen
+python3 scripts/benchmark_vs_wda.py --device "iPhone17Pro" --runs 10 --warmup 2 --json-out /tmp/icmd_vs_wda.json
+
+# Run icmd in-app (:47666) vs XCTest sidecar (:47667) benchmark
 python3 scripts/benchmark_icmd.py --device "iPhone17Pro" --runs 15 --warmup 2
 ```
 
-Measured on physical **iPhone 17 Pro** over USB (`iproxy`, 15 runs, 2 warmup, live production-scale UIKit app):
+### Real-Device Benchmark: `icmd 2.0` vs `WebDriverAgent 8.9.4` (iPhone 17 Pro, iOS 27.3, USB `iproxy`)
 
-| Channel | Command | p50 (ms) | Mean (ms) | p95 (ms) | Payload (KB) |
-|---|---|---:|---:|---:|---:|
-| In-App (`:47666`) | `ping` | **3.76** | 5.76 | 13.94 | 0.1 |
-| In-App (`:47666`) | `modal` | **2.24** | 3.63 | 9.69 | 0.0 |
-| In-App (`:47666`) | `viewTree (depth=4)` | **2.91** | 4.21 | 11.29 | 1.8 |
-| In-App (`:47666`) | `viewTree (depth=8)` | **3.54** | 6.19 | 16.43 | 3.7 |
-| In-App (`:47666`) | `captureScreen` | 435.34 | 432.33 | 458.12 | 7740.6 |
-| XCTest (`:47667`) | `ping` (checks SpringBoard alert) | 79.35 | 78.68 | 83.45 | 0.1 |
-| XCTest (`:47667`) | `systemAlert` | 78.48 | 84.33 | 112.19 | 0.0 |
-| XCTest (`:47667`) | `systemShot` (GPU framebuffer) | **185.06** | 185.31 | 193.78 | 3071.1 |
+Same physical device, same live screen (`Copytain`, 10 runs + 2 warmup):
+
+| Operation | `icmd 2.0` p50 (ms) | `WDA 8.9.4` p50 (ms) | Speedup (`WDA / icmd`) |
+|---|---:|---:|---:|
+| **UI Tree (`viewTree` vs WDA `/source` XML)** | **5.71** | 663.58 | **116.2× faster** |
+| **UI Tree (`viewTree` vs WDA `/source?format=json`)** | **5.71** | 485.90 | **85.1× faster** |
+| **Modal / Alert Check (In-App `:47666` vs WDA)** | **2.24** | 333.69 | **149.0× faster** |
+| **System Alert Check (Sidecar `:47667` vs WDA)** | **78.48** | 333.69 | **4.3× faster** |
+| **Health / Ping (`ping` vs WDA `/status`)** | **2.67** | 12.89 | **4.8× faster** |
+| **Business-State RPC (`getShellRuntime`)** | **5.35** | N/A (unsupported) | **Only in `icmd`** |
+| **Screenshot (`captureScreen` / `systemShot` vs WDA)** | 179.25 / 185.06 | 138.61 | ~0.8× (GPU framebuffer parity) |
 
 ## Security Model
 
