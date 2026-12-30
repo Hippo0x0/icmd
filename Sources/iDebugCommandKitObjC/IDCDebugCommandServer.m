@@ -679,9 +679,155 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
             NSString *childPath = [NSString stringWithFormat:@"%@.%lu", indexPath, (unsigned long)idx];
             [children addObject:[self serializeView:sub window:window indexPath:childPath depth:depth + 1 maxDepth:maxDepth includeHidden:includeHidden]];
         }
+        NSArray *accElements = view.accessibilityElements;
+        if (accElements.count > 0) {
+            for (NSUInteger idx = 0; idx < accElements.count; idx++) {
+                id item = accElements[idx];
+                if (![item isKindOfClass:[NSObject class]] || [item isKindOfClass:[UIView class]]) {
+                    continue;
+                }
+                NSString *accPath = [NSString stringWithFormat:@"%@.a%lu", indexPath, (unsigned long)idx];
+                [children addObject:[self serializeAccessibilityElement:(NSObject *)item indexPath:accPath depth:depth + 1 maxDepth:maxDepth]];
+            }
+        }
     }
     node[@"children"] = children;
     return node;
+}
+
+- (NSDictionary *)accessibilityElementSummary:(NSObject *)element {
+    CGRect frame = element.accessibilityFrame;
+    UIAccessibilityTraits traits = element.accessibilityTraits;
+    BOOL actionable = ((traits & UIAccessibilityTraitButton) != 0) || ((traits & UIAccessibilityTraitLink) != 0);
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"type": NSStringFromClass(element.class) ?: @"NSObject",
+        @"source": @"accessibilityElement",
+        @"screenFrame": [self rectDict:frame],
+        @"actionable": @(actionable),
+    }];
+    if (element.accessibilityLabel.length > 0) {
+        d[@"label"] = element.accessibilityLabel;
+        d[@"text"] = element.accessibilityLabel;
+    }
+    if ([element conformsToProtocol:@protocol(UIAccessibilityIdentification)]) {
+        NSString *accId = [(id<UIAccessibilityIdentification>)element accessibilityIdentifier];
+        if (accId.length > 0) {
+            d[@"identifier"] = accId;
+        }
+    }
+    if (element.accessibilityValue.length > 0) {
+        d[@"value"] = element.accessibilityValue;
+    }
+    return d;
+}
+
+- (NSDictionary *)serializeAccessibilityElement:(NSObject *)element
+                                      indexPath:(NSString *)indexPath
+                                          depth:(NSInteger)depth
+                                       maxDepth:(NSInteger)maxDepth {
+    NSMutableDictionary *d = [[self accessibilityElementSummary:element] mutableCopy];
+    d[@"indexPath"] = indexPath;
+    NSMutableArray *children = [NSMutableArray array];
+    if (depth < maxDepth) {
+        NSArray *nested = element.accessibilityElements;
+        for (NSUInteger idx = 0; idx < nested.count; idx++) {
+            id item = nested[idx];
+            if (![item isKindOfClass:[NSObject class]] || [item isKindOfClass:[UIView class]]) {
+                continue;
+            }
+            NSString *childPath = [NSString stringWithFormat:@"%@.a%lu", indexPath, (unsigned long)idx];
+            [children addObject:[self serializeAccessibilityElement:(NSObject *)item indexPath:childPath depth:depth + 1 maxDepth:maxDepth]];
+        }
+    }
+    d[@"children"] = children;
+    return d;
+}
+
+- (void)collectAccessibilityElementsFromObject:(NSObject *)obj into:(NSMutableArray<NSObject *> *)out {
+    [out addObject:obj];
+    for (id item in obj.accessibilityElements) {
+        if ([item isKindOfClass:[NSObject class]] && ![item isKindOfClass:[UIView class]]) {
+            [self collectAccessibilityElementsFromObject:(NSObject *)item into:out];
+        }
+    }
+}
+
+- (void)collectAccessibilityElementsInView:(UIView *)view into:(NSMutableArray<NSObject *> *)out {
+    if (view.hidden || view.alpha <= 0.01) return;
+    for (id item in view.accessibilityElements) {
+        if ([item isKindOfClass:[NSObject class]] && ![item isKindOfClass:[UIView class]]) {
+            [self collectAccessibilityElementsFromObject:(NSObject *)item into:out];
+        }
+    }
+    for (UIView *sub in view.subviews.reverseObjectEnumerator) {
+        [self collectAccessibilityElementsInView:sub into:out];
+    }
+}
+
+- (nullable NSDictionary *)tryTapAccessibilityElementWithId:(nullable NSString *)reqId
+                                                     params:(NSDictionary *)params
+                                                  hasCoords:(BOOL)hasCoords
+                                                 scenePoint:(CGPoint)scenePoint
+                                                    windows:(NSArray<UIWindow *> *)windows {
+    NSMutableArray<NSObject *> *candidates = [NSMutableArray array];
+    for (UIWindow *w in windows.reverseObjectEnumerator) {
+        [self collectAccessibilityElementsInView:w into:candidates];
+    }
+    if (candidates.count == 0) return nil;
+
+    NSObject *chosen = nil;
+    if (hasCoords) {
+        CGFloat bestArea = CGFLOAT_MAX;
+        for (NSObject *el in candidates) {
+            CGRect f = el.accessibilityFrame;
+            if (!CGRectIsEmpty(f) && CGRectContainsPoint(f, scenePoint)) {
+                CGFloat area = f.size.width * f.size.height;
+                if (area < bestArea) {
+                    bestArea = area;
+                    chosen = el;
+                }
+            }
+        }
+    } else {
+        NSString *qText = [params[@"text"] isKindOfClass:[NSString class]] ? params[@"text"] : nil;
+        NSString *qId = [params[@"identifier"] isKindOfClass:[NSString class]] ? params[@"identifier"] : nil;
+        NSString *qLabel = [params[@"label"] isKindOfClass:[NSString class]] ? params[@"label"] : nil;
+        NSString *qType = [params[@"type"] isKindOfClass:[NSString class]] ? params[@"type"] : nil;
+        BOOL contains = [params[@"contains"] boolValue];
+        if (!qText.length && !qId.length && !qLabel.length && !qType.length) return nil;
+
+        BOOL (^matchStr)(NSString *, NSString *) = ^BOOL(NSString *actual, NSString *expected) {
+            if (!expected.length) return YES;
+            if (!actual.length) return NO;
+            if (contains) return [actual rangeOfString:expected options:NSCaseInsensitiveSearch].location != NSNotFound;
+            return [actual caseInsensitiveCompare:expected] == NSOrderedSame;
+        };
+
+        for (NSObject *el in candidates) {
+            NSString *accId = [el conformsToProtocol:@protocol(UIAccessibilityIdentification)]
+                ? [(id<UIAccessibilityIdentification>)el accessibilityIdentifier]
+                : nil;
+            NSString *textVal = el.accessibilityLabel.length ? el.accessibilityLabel : el.accessibilityValue;
+            if (matchStr(accId, qId) &&
+                matchStr(el.accessibilityLabel, qLabel) &&
+                matchStr(textVal, qText) &&
+                matchStr(NSStringFromClass(el.class), qType)) {
+                chosen = el;
+                break;
+            }
+        }
+    }
+
+    if (!chosen || ![chosen accessibilityActivate]) {
+        return nil;
+    }
+    CGRect f = chosen.accessibilityFrame;
+    CGPoint pt = hasCoords ? scenePoint : CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+    return [self okResponseWithId:reqId payload:@{
+        @"action": @"swiftui.accessibilityActivate",
+        @"target": [self accessibilityElementSummary:chosen],
+        @"point": [self pointDict:pt],
+    }];
 }
 
 - (nullable UIView *)findFirstResponderInView:(UIView *)view {
@@ -959,7 +1105,9 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
         ? [self hitViewAtParams:params inScene:scene windows:windows outScenePoint:&scenePoint]
         : [self findViewMatchingParams:params inWindows:windows];
     if (!target) {
-        return [self errorResponseWithId:reqId code:@"tap_failed" message:@"No matching view found."];
+        NSDictionary *accResp = [self tryTapAccessibilityElementWithId:reqId params:params hasCoords:hasCoords scenePoint:scenePoint windows:windows];
+        if (accResp) return accResp;
+        return [self errorResponseWithId:reqId code:@"tap_failed" message:@"No matching view or SwiftUI accessibility element found."];
     }
     if (!hasCoords) {
         scenePoint = [self scenePointForView:target window:target.window];
@@ -1052,6 +1200,8 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
         }
         accCur = accCur.superview;
     }
+    NSDictionary *accResp = [self tryTapAccessibilityElementWithId:reqId params:params hasCoords:hasCoords scenePoint:scenePoint windows:windows];
+    if (accResp) return accResp;
     return [self errorResponseWithId:reqId code:@"tap_failed" message:@"Matched view has no activatable UIKit control, cell, or accessibility action."];
 }
 

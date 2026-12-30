@@ -472,20 +472,34 @@ public final class DebugCommandServer: @unchecked Sendable {
                 target = self.target(matching: request.query, in: scene)
             }
 
-            guard let target else {
-                return .failure(DebugCommandError(message: "No matching visible view was found."))
+            if let target {
+                switch self.performTap(on: target) {
+                case .success(let action):
+                    return .success([
+                        "action": action,
+                        "target": self.viewSummary(target.view, window: target.window),
+                        "point": self.pointDictionary(target.scenePoint)
+                    ])
+                case .failure(let error):
+                    if let accResult = self.tapAccessibilityElement(
+                        matching: request.query,
+                        at: point,
+                        in: scene
+                    ) {
+                        return .success(accResult)
+                    }
+                    return .failure(error)
+                }
             }
 
-            switch self.performTap(on: target) {
-            case .success(let action):
-                return .success([
-                    "action": action,
-                    "target": self.viewSummary(target.view, window: target.window),
-                    "point": self.pointDictionary(target.scenePoint)
-                ])
-            case .failure(let error):
-                return .failure(error)
+            if let accResult = self.tapAccessibilityElement(
+                matching: request.query,
+                at: point,
+                in: scene
+            ) {
+                return .success(accResult)
             }
+            return .failure(DebugCommandError(message: "No matching visible view or SwiftUI accessibility element was found."))
         }
     }
 
@@ -1215,7 +1229,7 @@ public final class DebugCommandServer: @unchecked Sendable {
 
         guard depth < maxDepth else { return dictionary }
 
-        let children = view.subviews.enumerated().compactMap { index, subview -> [String: Any]? in
+        var children = view.subviews.enumerated().compactMap { index, subview -> [String: Any]? in
             if !includeHidden, (subview.isHidden || subview.alpha <= 0.01) {
                 return nil
             }
@@ -1228,8 +1242,161 @@ public final class DebugCommandServer: @unchecked Sendable {
                 includeHidden: includeHidden
             )
         }
+        if let rawElements = view.accessibilityElements {
+            for (idx, item) in rawElements.enumerated() {
+                guard let obj = item as? NSObject, !(obj is UIView) else { continue }
+                children.append(
+                    accessibilityElementDictionary(
+                        obj,
+                        indexPath: "\(indexPath).a\(idx)",
+                        depth: depth + 1,
+                        maxDepth: maxDepth
+                    )
+                )
+            }
+        }
         dictionary["children"] = children
         return dictionary
+    }
+
+    @MainActor
+    private func accessibilityIdentifier(of element: NSObject) -> String? {
+        if let idObj = element as? UIAccessibilityIdentification {
+            return idObj.accessibilityIdentifier?.nilIfEmpty
+        }
+        return nil
+    }
+
+    @MainActor
+    private func accessibilityElementSummary(_ element: NSObject) -> [String: Any] {
+        let frame = element.accessibilityFrame
+        let traits = element.accessibilityTraits
+        let actionable = traits.contains(.button) || traits.contains(.link)
+        var dict: [String: Any] = [
+            "type": String(describing: type(of: element)),
+            "source": "accessibilityElement",
+            "screenFrame": rectDictionary(frame),
+            "actionable": actionable
+        ]
+        if let label = element.accessibilityLabel?.nilIfEmpty {
+            dict["label"] = label
+            dict["text"] = label
+        }
+        if let identifier = accessibilityIdentifier(of: element) {
+            dict["identifier"] = identifier
+        }
+        if let value = element.accessibilityValue?.nilIfEmpty {
+            dict["value"] = value
+        }
+        return dict
+    }
+
+    @MainActor
+    private func accessibilityElementDictionary(
+        _ element: NSObject,
+        indexPath: String,
+        depth: Int,
+        maxDepth: Int
+    ) -> [String: Any] {
+        var dict = accessibilityElementSummary(element)
+        dict["indexPath"] = indexPath
+        var children: [[String: Any]] = []
+        if depth < maxDepth, let nested = element.accessibilityElements {
+            for (idx, item) in nested.enumerated() {
+                guard let obj = item as? NSObject, !(obj is UIView) else { continue }
+                children.append(
+                    accessibilityElementDictionary(
+                        obj,
+                        indexPath: "\(indexPath).a\(idx)",
+                        depth: depth + 1,
+                        maxDepth: maxDepth
+                    )
+                )
+            }
+        }
+        dict["children"] = children
+        return dict
+    }
+
+    @MainActor
+    private func collectAccessibilityElements(in view: UIView, into out: inout [NSObject]) {
+        guard !view.isHidden, view.alpha > 0.01 else { return }
+        if let rawElements = view.accessibilityElements {
+            for item in rawElements {
+                guard let obj = item as? NSObject, !(obj is UIView) else { continue }
+                collectNestedAccessibilityElements(obj, into: &out)
+            }
+        }
+        for sub in view.subviews.reversed() {
+            collectAccessibilityElements(in: sub, into: &out)
+        }
+    }
+
+    @MainActor
+    private func collectNestedAccessibilityElements(_ element: NSObject, into out: inout [NSObject]) {
+        out.append(element)
+        if let nested = element.accessibilityElements {
+            for item in nested {
+                guard let obj = item as? NSObject, !(obj is UIView) else { continue }
+                collectNestedAccessibilityElements(obj, into: &out)
+            }
+        }
+    }
+
+    @MainActor
+    private func tapAccessibilityElement(
+        matching query: DebugViewQuery,
+        at point: CGPoint?,
+        in scene: UIWindowScene
+    ) -> [String: Any]? {
+        var candidates: [NSObject] = []
+        for window in visibleWindows(in: scene, includeExcludedWindows: false).reversed() {
+            collectAccessibilityElements(in: window, into: &candidates)
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        let chosen: NSObject?
+        if let point {
+            chosen = candidates
+                .filter { !$0.accessibilityFrame.isEmpty && $0.accessibilityFrame.contains(point) }
+                .min { $0.accessibilityFrame.area < $1.accessibilityFrame.area }
+        } else if query.hasCriteria {
+            chosen = candidates.first { el in
+                if let qId = query.identifier, !qId.isEmpty {
+                    guard let actual = accessibilityIdentifier(of: el),
+                          (query.contains ? actual.localizedCaseInsensitiveContains(qId) : actual.caseInsensitiveCompare(qId) == .orderedSame)
+                    else { return false }
+                }
+                if let qLabel = query.label, !qLabel.isEmpty {
+                    guard let actual = el.accessibilityLabel,
+                          (query.contains ? actual.localizedCaseInsensitiveContains(qLabel) : actual.caseInsensitiveCompare(qLabel) == .orderedSame)
+                    else { return false }
+                }
+                if let qText = query.text, !qText.isEmpty {
+                    let actual = el.accessibilityLabel ?? el.accessibilityValue ?? ""
+                    guard !actual.isEmpty,
+                          (query.contains ? actual.localizedCaseInsensitiveContains(qText) : actual.caseInsensitiveCompare(qText) == .orderedSame)
+                    else { return false }
+                }
+                if let qType = query.type, !qType.isEmpty {
+                    let actual = String(describing: Swift.type(of: el))
+                    guard (query.contains ? actual.localizedCaseInsensitiveContains(qType) : actual.caseInsensitiveCompare(qType) == .orderedSame)
+                    else { return false }
+                }
+                return true
+            }
+        } else {
+            chosen = nil
+        }
+
+        guard let target = chosen, target.accessibilityActivate() else { return nil }
+        let frame = target.accessibilityFrame
+        let center = point ?? CGPoint(x: frame.midX, y: frame.midY)
+        return [
+            "action": "swiftui.accessibilityActivate",
+            "target": accessibilityElementSummary(target),
+            "point": pointDictionary(center)
+        ]
     }
 
     @MainActor

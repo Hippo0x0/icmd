@@ -51,7 +51,24 @@ Pass `--device "<iPhone Name or UDID>"` to auto-tunnel over USB via `iproxy`. To
 
 ### 2. In-App Server (`ICMDKit`, DEBUG-only, `:47666`)
 
-**SwiftPM** (`Package.swift` exposes `ICMDKit` / `ICMDKitObjC` plus legacy `iDebugCommandKit` / `iDebugCommandKitObjC` aliases):
+**SwiftUI** (zero `#if DEBUG` boilerplate — automatically compiles to a no-op in Release, and supports SwiftUI `Text`/`Button`/`Toggle`/`NavigationLink` via `accessibilityElements` + `accessibilityActivate`):
+
+```swift
+import SwiftUI
+import iDebugCommandKit
+
+@main
+struct MyApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .icmdServer(token: "icmd-debug")
+        }
+    }
+}
+```
+
+**UIKit (SwiftPM)** (`Package.swift` exposes `ICMDKit` / `ICMDKitObjC` plus legacy `iDebugCommandKit` / `iDebugCommandKitObjC` aliases):
 
 ```swift
 #if DEBUG
