@@ -118,6 +118,8 @@ def parse_args():
 
     run_p = sub.add_parser("runner", help="Manage the lightweight XCTest sidecar (Runner/ICMDRunner.xcodeproj).")
     run_p.add_argument("action", choices=["start", "stop"])
+    run_p.add_argument("--device", dest="runner_device", help="Physical device name/UDID or iOS Simulator name/UDID.")
+    run_p.add_argument("--udid", dest="runner_udid", help="Explicit physical or simulator UDID.")
     run_p.add_argument("--destination", help="xcodebuild -destination string (e.g. 'id=<UDID>' or 'platform=iOS Simulator,name=iPhone 17').")
     run_p.add_argument("--team-id", help="Optional Apple DEVELOPMENT_TEAM for physical device signing.")
 
@@ -139,16 +141,20 @@ def add_coordinate_arguments(parser):
     parser.add_argument("--pixels", action="store_true")
 
 
-def resolve_udid(device_name_or_id):
+def resolve_udid(device_name_or_id, required=True):
     if not device_name_or_id:
         return None
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
         json_path = tf.name
     try:
-        subprocess.run(
+        proc = subprocess.run(
             ["xcrun", "devicectl", "list", "devices", "--json-output", json_path],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        if proc.returncode != 0:
+            if required:
+                raise SystemExit(f"Failed to query devicectl while resolving device {device_name_or_id!r}.")
+            return None
         with open(json_path, "r", encoding="utf-8") as h:
             payload = json.load(h)
     finally:
@@ -161,9 +167,58 @@ def resolve_udid(device_name_or_id):
         if device_name_or_id in {props.get("name"), dev.get("identifier"), hw.get("udid"), hw.get("serialNumber")}:
             udid = hw.get("udid")
             if not udid:
-                raise SystemExit(f"Device {device_name_or_id!r} has no hardware UDID.")
+                if required:
+                    raise SystemExit(f"Device {device_name_or_id!r} has no hardware UDID.")
+                return None
             return udid
-    raise SystemExit(f"Could not find device {device_name_or_id!r} in devicectl list devices.")
+    if required:
+        raise SystemExit(f"Could not find device {device_name_or_id!r} in devicectl list devices.")
+    return None
+
+
+def resolve_simulator_udid(device_name_or_id):
+    if not device_name_or_id:
+        return None
+    proc = subprocess.run(
+        ["xcrun", "simctl", "list", "devices", "available", "-j"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        payload = json.loads(proc.stdout)
+    except Exception:
+        return None
+
+    fallback = None
+    for runtime_devices in (payload.get("devices") or {}).values():
+        for dev in runtime_devices or []:
+            if not dev.get("isAvailable", True):
+                continue
+            if device_name_or_id in {dev.get("name"), dev.get("udid")}:
+                if dev.get("state") == "Booted":
+                    return dev.get("udid")
+                if fallback is None:
+                    fallback = dev.get("udid")
+    return fallback
+
+
+def resolve_destination(device_name_or_id=None, udid=None, destination=None):
+    if destination:
+        return destination
+    if udid:
+        return f"id={udid}"
+    if device_name_or_id:
+        hw_udid = resolve_udid(device_name_or_id, required=False)
+        if hw_udid:
+            return f"id={hw_udid}"
+        sim_udid = resolve_simulator_udid(device_name_or_id)
+        if sim_udid:
+            return f"platform=iOS Simulator,id={sim_udid}"
+        raise SystemExit(
+            f"Could not find physical device or available iOS Simulator matching {device_name_or_id!r}."
+        )
+    raise SystemExit("Provide --device/--udid or --destination for `icmd runner start`.")
 
 
 def find_free_local_port():
@@ -241,8 +296,9 @@ def send_cmd(host, port, token, command, params, timeout):
     deadline = time.time() + timeout
     last_err = None
     while time.time() < deadline:
+        remaining = max(0.5, deadline - time.time())
         try:
-            return send_once(host, port, token, command, params, min(2.5, timeout))
+            return send_once(host, port, token, command, params, remaining)
         except (ConnectionResetError, BrokenPipeError, socket.timeout, TimeoutError, OSError) as err:
             last_err = err
             time.sleep(0.15)
@@ -272,18 +328,17 @@ def main():
     args = parse_args()
 
     if args.command == "runner":
+        eff_device = getattr(args, "runner_device", None) or args.device
+        eff_udid = getattr(args, "runner_udid", None) or args.udid
         if args.action == "stop":
+            args.device = eff_device
+            args.udid = eff_udid
             with connect_port(args, args.runner_port) as (h, p):
                 print(json.dumps(send_cmd(h, p, args.token, "stop", {}, args.timeout), indent=2))
             return
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         proj = os.path.join(repo_root, "Runner", "ICMDRunner.xcodeproj")
-        dest = args.destination
-        if not dest:
-            udid = args.udid or resolve_udid(args.device)
-            if not udid:
-                raise SystemExit("Provide --device/--udid or --destination for `icmd runner start`.")
-            dest = f"id={udid}"
+        dest = resolve_destination(eff_device, eff_udid, args.destination)
         cmd = [
             "xcodebuild", "test",
             "-project", proj,

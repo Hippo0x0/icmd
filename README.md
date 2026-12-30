@@ -97,6 +97,29 @@ Both channels support custom commands:
 - **In-app (`:47666`, Swift & ObjC full parity)**: `ping`, `listCommands`, `viewTree`, `captureScreen`, `tap` (`UIControl` / `UISwitch` / `UITableView` / `UICollectionView` / `accessibilityActivate`), `scroll` (`overshoot` / `endDragging`), `autoScroll` (`CADisplayLink`), `setText`, `modal`, `dismissModal`, plus app-defined custom commands (`registerCommand:`).
 - **XCTest Sidecar (`:47667`)**: `ping`, `listCommands`, `systemAlert`, `dismissSystemAlert`, `hidTap`, `hidSwipe`, `home`, `activateApp`, `terminateApp`, `systemShot`, `stop`, plus custom commands (`ICMDRunnerServerTests.registerCommand(_:handler:)`).
 
+## Testing & Benchmarks
+
+```bash
+# Run CLI & JSON-RPC integration tests (mock loopback servers, no device needed)
+python3 -m unittest discover -s tests -v
+
+# Run reproducible end-to-end latency benchmark against a live simulator or physical iPhone
+python3 scripts/benchmark_icmd.py --device "iPhone17Pro" --runs 15 --warmup 2
+```
+
+Measured on physical **iPhone 17 Pro** over USB (`iproxy`, 15 runs, 2 warmup, live production-scale UIKit app):
+
+| Channel | Command | p50 (ms) | Mean (ms) | p95 (ms) | Payload (KB) |
+|---|---|---:|---:|---:|---:|
+| In-App (`:47666`) | `ping` | **3.76** | 5.76 | 13.94 | 0.1 |
+| In-App (`:47666`) | `modal` | **2.24** | 3.63 | 9.69 | 0.0 |
+| In-App (`:47666`) | `viewTree (depth=4)` | **2.91** | 4.21 | 11.29 | 1.8 |
+| In-App (`:47666`) | `viewTree (depth=8)` | **3.54** | 6.19 | 16.43 | 3.7 |
+| In-App (`:47666`) | `captureScreen` | 435.34 | 432.33 | 458.12 | 7740.6 |
+| XCTest (`:47667`) | `ping` (checks SpringBoard alert) | 79.35 | 78.68 | 83.45 | 0.1 |
+| XCTest (`:47667`) | `systemAlert` | 78.48 | 84.33 | 112.19 | 0.0 |
+| XCTest (`:47667`) | `systemShot` (GPU framebuffer) | **185.06** | 185.31 | 193.78 | 3071.1 |
+
 ## Security Model
 
 `ICMDKit` is strictly DEBUG-only (`#if I_DEBUG_COMMAND_KIT` / `#if defined(DEBUG)`), binds exclusively to `127.0.0.1` loopback, requires a shared token on every JSON-RPC line, and compiles to zero exported symbols in Release builds.

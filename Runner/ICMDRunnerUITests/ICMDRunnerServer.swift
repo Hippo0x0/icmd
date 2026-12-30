@@ -292,19 +292,28 @@ final class ICMDRunnerServerTests: XCTestCase {
               let x2 = params["x2"] as? Double, let y2 = params["y2"] as? Double else {
             return err(id, "hid_swipe_failed", "Provide x1, y1, x2, y2 in points.")
         }
-        let duration = max(0.01, min(params["duration"] as? Double ?? 0.08, 2.0))
+        let duration = max(0.01, min(params["duration"] as? Double ?? 0.08, 5.0))
         let repeatCount = max(1, min(params["repeat"] as? Int ?? 1, 50))
         let interval = max(0.05, min(params["interval"] as? Double ?? 0.8, 5.0))
+        let distance = hypot(x2 - x1, y2 - y1)
+        let velocityPtsPerSec = max(50.0, min(distance / duration, 15000.0))
+        let velocity = XCUIGestureVelocity(rawValue: CGFloat(velocityPtsPerSec))
         let origin = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
         let start = origin.withOffset(CGVector(dx: x1, dy: y1))
         let end = origin.withOffset(CGVector(dx: x2, dy: y2))
         for i in 0..<repeatCount {
-            start.press(forDuration: 0.01, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.0)
+            start.press(forDuration: 0.01, thenDragTo: end, withVelocity: velocity, thenHoldForDuration: 0.0)
             if i + 1 < repeatCount {
                 Thread.sleep(forTimeInterval: interval)
             }
         }
-        return ok(id, ["action": "hidSwipe", "repeat": repeatCount, "duration": duration])
+        return ok(id, [
+            "action": "hidSwipe",
+            "repeat": repeatCount,
+            "duration": duration,
+            "distance": distance,
+            "velocityPtsPerSec": velocityPtsPerSec
+        ])
     }
 
     private func ok(_ id: String?, _ payload: [String: Any]) -> [String: Any] {
