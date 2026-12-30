@@ -316,17 +316,27 @@ public final class DebugCommandServer: @unchecked Sendable {
                 params["includeDebugOverlay"] as? Bool ??
                 false
             let afterScreenUpdates = params["afterScreenUpdates"] as? Bool ?? true
+            let fmt = ((params["format"] as? String) ?? "png").lowercased()
+            let isJPEG = (fmt == "jpeg" || fmt == "jpg")
+            let quality = max(0.1, min(params["quality"] as? Double ?? 0.8, 1.0))
+            let reqScale = params["scale"] as? Double
             switch captureScreen(
                 includeExcludedWindows: includeExcludedWindows,
-                afterScreenUpdates: afterScreenUpdates
+                afterScreenUpdates: afterScreenUpdates,
+                isJPEG: isJPEG,
+                quality: quality,
+                requestedScale: reqScale
             ) {
             case .success(let capture):
+                let b64 = capture.pngData.base64EncodedString()
                 return okResponse(id: id, payload: [
-                    "format": "png",
+                    "format": isJPEG ? "jpeg" : "png",
                     "width": capture.width,
                     "height": capture.height,
                     "scale": capture.scale,
-                    "pngBase64": capture.pngData.base64EncodedString()
+                    "bytes": capture.pngData.count,
+                    "dataBase64": b64,
+                    "pngBase64": isJPEG ? "" : b64
                 ])
             case .failure(let error):
                 return errorResponse(id: id, code: "capture_failed", message: error.message)
@@ -678,13 +688,19 @@ public final class DebugCommandServer: @unchecked Sendable {
 
     private func captureScreen(
         includeExcludedWindows: Bool,
-        afterScreenUpdates: Bool
+        afterScreenUpdates: Bool,
+        isJPEG: Bool,
+        quality: Double,
+        requestedScale: Double?
     ) -> Result<ScreenCapture, DebugCommandError> {
         if Thread.isMainThread {
             return runOnMainActor {
                 captureScreenOnMain(
                     includeExcludedWindows: includeExcludedWindows,
-                    afterScreenUpdates: afterScreenUpdates
+                    afterScreenUpdates: afterScreenUpdates,
+                    isJPEG: isJPEG,
+                    quality: quality,
+                    requestedScale: requestedScale
                 )
             }
         }
@@ -693,7 +709,10 @@ public final class DebugCommandServer: @unchecked Sendable {
             self.runOnMainActor {
                 self.captureScreenOnMain(
                     includeExcludedWindows: includeExcludedWindows,
-                    afterScreenUpdates: afterScreenUpdates
+                    afterScreenUpdates: afterScreenUpdates,
+                    isJPEG: isJPEG,
+                    quality: quality,
+                    requestedScale: requestedScale
                 )
             }
         }
@@ -895,7 +914,10 @@ public final class DebugCommandServer: @unchecked Sendable {
     @MainActor
     private func captureScreenOnMain(
         includeExcludedWindows: Bool,
-        afterScreenUpdates: Bool
+        afterScreenUpdates: Bool,
+        isJPEG: Bool,
+        quality: Double,
+        requestedScale: Double?
     ) -> Result<ScreenCapture, DebugCommandError> {
         guard UIApplication.shared.applicationState == .active else {
             return .failure(DebugCommandError(message: "App is not active."))
@@ -917,13 +939,23 @@ public final class DebugCommandServer: @unchecked Sendable {
             return .failure(DebugCommandError(message: "Invalid scene bounds."))
         }
 
+        let nativeScale = scene.screen.scale
+        let targetScale: CGFloat
+        if let requestedScale, requestedScale > 0 {
+            targetScale = CGFloat(min(max(requestedScale, 0.25), Double(nativeScale)))
+        } else {
+            targetScale = nativeScale
+        }
+
         let format = UIGraphicsImageRendererFormat()
-        format.scale = scene.screen.scale
-        format.opaque = false
+        format.scale = targetScale
+        format.opaque = isJPEG
 
         let image = UIGraphicsImageRenderer(size: bounds.size, format: format).image { context in
-            UIColor.clear.setFill()
-            context.fill(CGRect(origin: .zero, size: bounds.size))
+            if !isJPEG {
+                UIColor.clear.setFill()
+                context.fill(CGRect(origin: .zero, size: bounds.size))
+            }
 
             for window in windows {
                 context.cgContext.saveGState()
@@ -936,8 +968,11 @@ public final class DebugCommandServer: @unchecked Sendable {
             }
         }
 
-        guard let data = image.pngData() else {
-            return .failure(DebugCommandError(message: "Failed to encode PNG."))
+        let encodedData: Data? = isJPEG
+            ? image.jpegData(compressionQuality: CGFloat(quality))
+            : image.pngData()
+        guard let data = encodedData else {
+            return .failure(DebugCommandError(message: "Failed to encode screenshot."))
         }
 
         return .success(ScreenCapture(

@@ -23,7 +23,7 @@ final class ICMDRunnerServerTests: XCTestCase {
     private static let builtInCommands: [String] = [
         "ping", "listCommands", "systemAlert", "dismissSystemAlert",
         "hidTap", "hidSwipe", "home", "activateApp", "terminateApp",
-        "systemShot", "stop"
+        "systemShot", "setClipboard", "stop"
     ]
 
     /// Register a custom out-of-process XCTest command callable via `icmd send --runner <name>`.
@@ -192,15 +192,44 @@ final class ICMDRunnerServerTests: XCTestCase {
             return ok(id, ["action": "terminateApp", "bundleId": bundleId])
         case "systemShot":
             let screenshot = XCUIScreen.main.screenshot()
-            let png = screenshot.pngRepresentation
-            let image = screenshot.image
+            let fmt = ((params["format"] as? String) ?? "png").lowercased()
+            let quality = max(0.1, min(params["quality"] as? Double ?? 0.8, 1.0))
+            let reqScale = params["scale"] as? Double
+            var image = screenshot.image
+            if let s = reqScale, s > 0, s < Double(image.scale) {
+                let targetScale = CGFloat(max(0.25, s))
+                let rfmt = UIGraphicsImageRendererFormat()
+                rfmt.scale = targetScale
+                rfmt.opaque = true
+                image = UIGraphicsImageRenderer(size: image.size, format: rfmt).image { _ in
+                    image.draw(in: CGRect(origin: .zero, size: image.size))
+                }
+            }
+            let data: Data
+            let outFmt: String
+            if fmt == "jpeg" || fmt == "jpg" {
+                guard let jpg = image.jpegData(compressionQuality: CGFloat(quality)) else {
+                    return err(id, "system_shot_failed", "JPEG encoding failed.")
+                }
+                data = jpg
+                outFmt = "jpeg"
+            } else {
+                data = (reqScale != nil) ? (image.pngData() ?? screenshot.pngRepresentation) : screenshot.pngRepresentation
+                outFmt = "png"
+            }
             return ok(id, [
-                "pngBase64": png.base64EncodedString(),
+                "format": outFmt,
+                "dataBase64": data.base64EncodedString(),
+                "pngBase64": outFmt == "png" ? data.base64EncodedString() : "",
                 "width": Double(image.size.width),
                 "height": Double(image.size.height),
                 "scale": Double(image.scale),
-                "bytes": png.count
+                "bytes": data.count
             ])
+        case "setClipboard":
+            let text = params["text"] as? String ?? ""
+            UIPasteboard.general.string = text
+            return ok(id, ["action": "setClipboard", "length": text.count])
         case "stop":
             shouldStop = true
             return ok(id, ["stopping": true])

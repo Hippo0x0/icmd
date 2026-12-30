@@ -49,8 +49,11 @@ def parse_args():
     tree.add_argument("--include-hidden", action="store_true")
 
     for name in ("shot", "capture"):
-        cap = sub.add_parser(name, help="Capture the foreground app screen (or --system full screen) as PNG.")
-        cap.add_argument("-o", "--out", required=True, help="Output PNG path.")
+        cap = sub.add_parser(name, help="Capture the foreground app screen (or --system full screen) as PNG/JPEG.")
+        cap.add_argument("-o", "--out", required=True, help="Output image path (.png or .jpg/.jpeg).")
+        cap.add_argument("--format", choices=["png", "jpeg"], help="Image format (defaults to jpeg if -o ends with .jpg/.jpeg, else png).")
+        cap.add_argument("--quality", type=float, default=0.8, help="JPEG quality 0.1..1.0 (default: 0.8).")
+        cap.add_argument("--scale", type=float, help="Optional render scale (e.g. 1.0 for fast 1x agent screenshots).")
         cap.add_argument("--include-excluded-windows", action="store_true")
         cap.add_argument("--before-updates", action="store_true")
         cap.add_argument("--system", action="store_true", help="Capture system-level screen via XCTest sidecar (:47667).")
@@ -457,17 +460,28 @@ def main():
                 print(text)
             return
         elif args.command in ("shot", "capture"):
+            fmt = args.format
+            if not fmt:
+                ext = os.path.splitext(args.out)[1].lower()
+                fmt = "jpeg" if ext in (".jpg", ".jpeg") else "png"
+            shot_params = {"format": fmt, "quality": args.quality}
+            if args.scale is not None:
+                shot_params["scale"] = args.scale
             if getattr(args, "system", False):
-                payload = send_cmd(host, port, args.token, "systemShot", {}, max(args.timeout, 15.0))
+                payload = send_cmd(host, port, args.token, "systemShot", shot_params, max(args.timeout, 15.0))
             else:
-                payload = send_cmd(host, port, args.token, "captureScreen", {
+                shot_params.update({
                     "includeExcludedWindows": args.include_excluded_windows,
                     "afterScreenUpdates": not args.before_updates,
-                }, args.timeout)
+                })
+                payload = send_cmd(host, port, args.token, "captureScreen", shot_params, args.timeout)
+            b64 = payload.get("dataBase64") or payload.get("pngBase64")
+            if not b64:
+                raise SystemExit("Screenshot response did not contain image data.")
             p = os.path.abspath(args.out)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "wb") as f:
-                f.write(base64.b64decode(payload["pngBase64"]))
+                f.write(base64.b64decode(b64))
             print(p)
             return
         elif args.command == "tap":

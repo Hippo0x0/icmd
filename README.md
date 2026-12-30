@@ -126,7 +126,8 @@ Same physical device, same live screen (`Copytain`, 10 runs + 2 warmup):
 | **System Alert Check (Sidecar `:47667` vs WDA)** | **78.48** | 333.69 | **4.3× faster** |
 | **Health / Ping (`ping` vs WDA `/status`)** | **2.67** | 12.89 | **4.8× faster** |
 | **Business-State RPC (`getShellRuntime`)** | **5.35** | N/A (unsupported) | **Only in `icmd`** |
-| **Screenshot (`captureScreen` / `systemShot` vs WDA)** | 179.25 / 185.06 | 138.61 | ~0.8× (GPU framebuffer parity) |
+| **Fast Screenshot (`shot --system --scale 1.0 -o out.jpg`)** | **92.12** (48 KB) | 138.61 (841 KB) | **1.5× faster & 17× smaller** |
+| **Full-Res PNG Screenshot (`shot --system -o out.png`)** | **118.24** (597 KB) | 138.61 (841 KB) | **1.2× faster** |
 
 ## Security Model
 

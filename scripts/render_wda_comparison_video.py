@@ -166,128 +166,141 @@ def render_act1(t_act, icmd_samples, wda_samples, speedup):
     return img
 
 
-def render_act2(t_act, phone_img):
+def render_act2(t_act, shots):
     img = Image.new("RGB", (W, H), BG)
     draw = ImageDraw.Draw(img)
     draw_header(
         draw,
-        "Beyond Black-Box UI: Business State RPC + System Alerts",
-        "App As A Service (:47666) + On-Demand XCTest Sidecar (:47667) — capabilities WDA cannot provide",
-        "2 / 3   CAPABILITIES",
+        "Live iPhone 17 Pro Flow: System Alert -> In-App Alert -> Chat & Business RPC",
+        "Real captured screens on Copytain (iPhone 17 Pro, iOS 27.3)  •  App As A Service (:47666) + XCTest Sidecar (:47667)",
+        "2 / 3   LIVE WORKFLOW",
     )
 
-    # Left: Real iPhone 17 Pro Copytain Screenshot in bezel
-    px, py = 84, 155
+    # Pick live phone frame by timeline stage
+    if t_act < 2.8:
+        stage = 0
+        phone_img = shots["sysalert"]
+        caption = "Step 1: Live SpringBoard System Alert"
+        cap_col = RED
+    elif t_act < 5.4:
+        stage = 1
+        phone_img = shots["inapp"]
+        caption = "Step 2: Live In-App UIAlertController"
+        cap_col = AMBER
+    else:
+        stage = 2
+        phone_img = shots["chat"]
+        caption = "Step 3: Switched to Chat & Sent Message"
+        cap_col = GREEN
+
+    px, py = 84, 152
     pw, ph = 380, 822
-    rrect(draw, (px - 12, py - 12, px + pw + 12, py + ph + 12), r=38, fill=(28, 33, 40), outline=BORDER, width=3)
-    resized = phone_img.resize((pw, ph), Image.Resampling.LANCZOS)
-    img.paste(resized, (px, py))
-    draw.text((px + 55, py + ph + 20), "Live iPhone 17 Pro  •  Copytain", font=F_MONO_SM, fill=MUTED)
+    rrect(draw, (px - 12, py - 12, px + pw + 12, py + ph + 12), r=38, fill=(28, 33, 40), outline=cap_col, width=3)
+    img.paste(phone_img.resize((pw, ph), Image.Resampling.LANCZOS), (px, py))
+    draw.text((px + 10, py + ph + 18), caption, font=F_MONO_SM, fill=cap_col)
 
-    # Right Top Card: In-App Business State RPC (:47666)
-    c1 = (520, 155, 1856, 550)
-    rrect(draw, c1, r=20, fill=CARD, outline=GREEN, width=2)
-    draw.text((554, 182), "Channel 1: In-App RPC (:47666) — Direct Business State Access", font=F_H2, fill=GREEN)
-    rrect(draw, (1495, 180, 1826, 222), r=12, fill=RED_BG, outline=RED, width=1)
-    draw.text((1516, 190), "WDA: Not Supported", font=F_MONO_SM, fill=RED)
-
-    lines1 = [
-        ("$ icmd --device iPhone17Pro send getShellRuntime", CYAN),
-        ('  -> 5.35 ms p50  |  {"runtime": "ish", "displayName": "iSH ARM64",', TEXT),
-        ('                      "available": ["alpine", "ish"]}', TEXT),
-        ("", TEXT),
-        ('$ icmd --device iPhone17Pro send listFilesystem --params \'{"path":"/workspace"}\'', CYAN),
-        ('  -> 15 sandbox entries: /workspace/chats, /workspace/exports, /workspace/hello-web ...', TEXT),
-        ("", TEXT),
-        ("Register any app command in 3 lines (Swift & ObjC parity): routes, auth, mocks, perf probes.", MUTED),
+    # Card 1: Step 1 — SpringBoard System Alert (:47667)
+    rrect(draw, (520, 152, 1856, 412), r=18, fill=CARD, outline=GREEN if stage >= 0 else BORDER, width=3 if stage == 0 else 2)
+    draw.text((552, 174), "Step 1: Dismiss Real SpringBoard System Alert (:47667 Sidecar)", font=F_H2, fill=CYAN)
+    rrect(draw, (1500, 172, 1826, 212), r=12, fill=GREEN_BG, outline=GREEN, width=1)
+    draw.text((1522, 181), "78.5 ms  (4.3x vs WDA)", font=F_MONO_SM, fill=GREEN)
+    s1_lines = [
+        ("$ icmd --device iPhone17Pro modal --system", CYAN),
+        ('  -> {"present": true, "title": "Copytain wants to paste...", "buttons": ["Allow Paste", "Don\'t Allow"]}', TEXT),
+        ("$ icmd --device iPhone17Pro dismiss --system --strategy allow", CYAN),
+        ('  -> {"dismissed": true, "button": "Allow Paste"}   # Works on Allow Paste / Local Network / Location / ATT', GREEN),
     ]
-    reveal1 = int(min(len(lines1), max(1, (t_act / 0.45))))
-    for i, (txt, col) in enumerate(lines1[:reveal1]):
-        draw.text((554, 245 + i * 35), txt, font=F_MONO_SM, fill=col)
+    for i, (txt, col) in enumerate(s1_lines):
+        draw.text((552, 232 + i * 38), txt, font=F_MONO_SM, fill=col)
 
-    # Right Bottom Card: On-Demand XCTest Sidecar (:47667)
-    c2 = (520, 580, 1856, 985)
-    rrect(draw, c2, r=20, fill=CARD, outline=CYAN, width=2)
-    draw.text((554, 607), "Channel 2: XCTest Sidecar (:47667) — System Alerts & HID", font=F_H2, fill=CYAN)
-    rrect(draw, (1450, 605, 1826, 647), r=12, fill=GREEN_BG, outline=GREEN, width=1)
-    draw.text((1470, 615), "Stoppable: 0 Idle Overhead", font=F_MONO_SM, fill=GREEN)
-
-    lines2 = [
-        ("$ icmd --device iPhone17Pro dismiss", CYAN),
-        ("  1) Checks in-app UIAlertController / Modal (:47666)  ->  2.24 ms p50 (149x vs WDA)", GREEN),
-        ("  2) Auto-fallback to SpringBoard System Alert (:47667) ->  78.5 ms p50 (4.3x vs WDA 333.7 ms)", GREEN),
-        ("", TEXT),
-        ("$ icmd swipe --x1 201 --y1 600 --x2 201 --y2 300 --duration 0.40   # 750 pt/s HID", CYAN),
-        ("$ icmd shot --system -o screen.png   # 185 ms GPU framebuffer (works on alerts/lockscreen)", TEXT),
-        ("$ icmd home  &&  icmd app activate com.copytain.ios  &&  icmd runner stop", TEXT),
-        ("Handles Local Network / Allow Paste / Location / ATT dialogs, then exits cleanly before benchmarks.", MUTED),
+    # Card 2: Step 2 — In-App Modal + Live Chat Navigation & Message Send (:47666)
+    rrect(draw, (520, 434, 1856, 728), r=18, fill=CARD, outline=GREEN if stage >= 1 else BORDER, width=3 if stage >= 1 else 2)
+    draw.text((552, 456), "Step 2 & 3: Dismiss In-App Alert -> Switch Tab -> Send Chat Message", font=F_H2, fill=GREEN)
+    rrect(draw, (1540, 454, 1826, 494), r=12, fill=GREEN_BG, outline=GREEN, width=1)
+    draw.text((1564, 463), "In-App UIKit (< 6 ms)", font=F_MONO_SM, fill=GREEN)
+    s2_lines = [
+        ("$ icmd dismiss --in-app    # Dismisses 'Sync Reminder #2673' (2.24 ms p50, 149x faster than WDA)", CYAN),
+        ("$ icmd tap --identifier mainTab.chat", CYAN),
+        ('  -> {"action": "control.sendActions", "identifier": "mainTab.chat"}', TEXT),
+        ('$ icmd send sendMessage --params \'{"text": "Summarize icmd 2.0 in one sentence"}\'', CYAN),
+        ('  -> {"textLength": 25, "send": "control.sendActions"}   # Live LLM reply streaming on device!', GREEN),
     ]
-    reveal2 = int(min(len(lines2), max(0, ((t_act - 2.2) / 0.45))))
-    for i, (txt, col) in enumerate(lines2[:reveal2]):
-        draw.text((554, 670 + i * 36), txt, font=F_MONO_SM, fill=col)
+    for i, (txt, col) in enumerate(s2_lines):
+        draw.text((552, 514 + i * 38), txt, font=F_MONO_SM, fill=col if stage >= 1 else MUTED)
+
+    # Card 3: Business-State RPC + Fast 1x JPEG Screenshot
+    rrect(draw, (520, 750, 1856, 986), r=18, fill=CARD, outline=CYAN if stage == 2 else BORDER, width=2)
+    draw.text((552, 772), "Bonus: App-Internal Business State RPC + Fast 1x JPEG Screenshot", font=F_H2, fill=AMBER)
+    rrect(draw, (1510, 770, 1826, 810), r=12, fill=RED_BG, outline=RED, width=1)
+    draw.text((1534, 779), "WDA: Not Supported", font=F_MONO_SM, fill=RED)
+    s3_lines = [
+        ("$ icmd send getShellRuntime   ->  5.35 ms p50  |  {\"runtime\": \"ish\", \"displayName\": \"iSH ARM64\"}", TEXT),
+        ("$ icmd shot --system --scale 1.0 -o screen.jpg  ->  92.1 ms  |  48.4 KB  (1.5x faster & 17x smaller vs WDA)", GREEN),
+        ("$ icmd runner stop   ->  {\"stopping\": true}   # Zero XCTest overhead during perf benchmarks", MUTED),
+    ]
+    for i, (txt, col) in enumerate(s3_lines):
+        draw.text((552, 832 + i * 42), txt, font=F_MONO_SM, fill=col)
 
     return img
 
 
-def render_act3(t_act, data):
+def render_act3(t_act, data, fast_shot):
     img = Image.new("RGB", (W, H), BG)
     draw = ImageDraw.Draw(img)
     draw_header(
         draw,
-        "Measured Latency Summary — Physical iPhone 17 Pro (Log Scale)",
-        "10 runs + 2 warmup over USB iproxy  •  Lower is better  •  Reproducible via scripts/benchmark_vs_wda.py",
+        "Measured Latency Comparison — Physical iPhone 17 Pro (Linear Scale)",
+        "Same device (iPhone 17 Pro, USB iproxy)  •  Linear 0-700 ms axis shows true 116x-149x gap  •  Lower is better",
         "3 / 3   BENCHMARK",
     )
 
+    fast_jpg_ms = fast_shot.get("systemShot JPEG 1x q=0.8", {}).get("p50_ms", 92.12)
     rows = [
         ("UI Tree (vs WDA XML)", data["icmd"]["viewTree_d8"]["p50_ms"], data["wda"]["source_xml"]["p50_ms"], "116.2x faster"),
         ("UI Tree (vs WDA JSON)", data["icmd"]["viewTree_d8"]["p50_ms"], data["wda"]["source_json"]["p50_ms"], "85.1x faster"),
-        ("Modal / Alert (In-App vs WDA)", 2.24, data["wda"]["alert_buttons"]["p50_ms"], "149.0x faster"),
+        ("Modal Check (In-App vs WDA)", 2.24, data["wda"]["alert_buttons"]["p50_ms"], "149.0x faster"),
         ("System Alert (Sidecar vs WDA)", 78.48, data["wda"]["alert_buttons"]["p50_ms"], "4.3x faster"),
-        ("Health / Ping (vs WDA /status)", data["icmd"]["ping"]["p50_ms"], data["wda"]["status"]["p50_ms"], "4.8x faster"),
+        ("Fast Shot (JPEG 1x vs WDA)", fast_jpg_ms, data["wda"]["screenshot"]["p50_ms"], "1.5x / 17x smaller"),
         ("Business RPC (getShellRuntime)", data["icmd"]["custom_rpc"]["p50_ms"], None, "Only in icmd"),
     ]
 
     rrect(draw, (64, 150, 1856, 860), r=20, fill=CARD, outline=BORDER, width=2)
-    # Legend
-    rrect(draw, (1320, 175, 1344, 199), r=4, fill=GREEN, outline=GREEN, width=1)
-    draw.text((1356, 173), "icmd 2.0 (p50 ms)", font=F_BODY, fill=TEXT)
-    rrect(draw, (1580, 175, 1604, 199), r=4, fill=RED, outline=RED, width=1)
-    draw.text((1616, 173), "WDA 8.9.4 (p50 ms)", font=F_BODY, fill=TEXT)
+    rrect(draw, (1280, 175, 1304, 199), r=4, fill=GREEN, outline=GREEN, width=1)
+    draw.text((1316, 173), "icmd 2.0 (p50 ms)", font=F_BODY, fill=TEXT)
+    rrect(draw, (1550, 175, 1574, 199), r=4, fill=RED, outline=RED, width=1)
+    draw.text((1586, 173), "WDA 8.9.4 (p50 ms)", font=F_BODY, fill=TEXT)
 
-    ease = min(1.0, max(0.0, t_act / 1.4))
+    ease = min(1.0, max(0.0, t_act / 1.3))
     ease = 1.0 - (1.0 - ease) ** 3
 
-    x_bar0, max_bar_w = 480, 980
-    log_min, log_max = math.log10(1.0), math.log10(1000.0)
+    x_bar0, max_bar_w, max_ms = 470, 950, 700.0
 
     def to_w(ms):
-        lv = max(log_min, min(log_max, math.log10(max(1.0, ms))))
-        return int(max_bar_w * ((lv - log_min) / (log_max - log_min)) * ease)
+        return int(max_bar_w * min(1.0, max(0.0, ms / max_ms)) * ease)
 
-    # Grid lines at 1, 10, 100, 1000 ms
-    for tick in (1, 10, 100, 1000):
-        tx = x_bar0 + int(max_bar_w * ((math.log10(tick) - log_min) / (log_max - log_min)))
+    # Linear grid lines at 0, 100, 200, 300, 400, 500, 600, 700 ms
+    for tick in range(0, 701, 100):
+        tx = x_bar0 + int(max_bar_w * (tick / max_ms))
         draw.line((tx, 225, tx, 820), fill=(36, 43, 53), width=1)
         draw.text((tx - 18, 826), f"{tick}ms", font=F_MONO_SM, fill=MUTED)
 
     for idx, (label, ims, wms, badge) in enumerate(rows):
         y0 = 240 + idx * 95
-        draw.text((96, y0 + 18), label, font=F_H3, fill=TEXT)
+        draw.text((92, y0 + 18), label, font=F_H3, fill=TEXT)
 
-        iw = max(14, to_w(ims))
-        rrect(draw, (x_bar0, y0 + 4, x_bar0 + iw, y0 + 34), r=6, fill=GREEN, outline=GREEN, width=1)
+        iw = max(8, to_w(ims))
+        rrect(draw, (x_bar0, y0 + 4, x_bar0 + iw, y0 + 34), r=5, fill=GREEN, outline=GREEN, width=1)
         draw.text((x_bar0 + iw + 12, y0 + 7), f"{ims:.2f} ms", font=F_MONO_SM, fill=GREEN)
 
         if wms is not None:
-            ww = max(14, to_w(wms))
-            rrect(draw, (x_bar0, y0 + 42, x_bar0 + ww, y0 + 72), r=6, fill=RED, outline=RED, width=1)
+            ww = max(10, to_w(wms))
+            rrect(draw, (x_bar0, y0 + 42, x_bar0 + ww, y0 + 72), r=5, fill=RED, outline=RED, width=1)
             draw.text((x_bar0 + ww + 12, y0 + 45), f"{wms:.2f} ms", font=F_MONO_SM, fill=RED)
         else:
             draw.text((x_bar0 + 8, y0 + 45), "N/A  (WDA cannot access app-internal business state)", font=F_MONO_SM, fill=AMBER)
 
-        rrect(draw, (1610, y0 + 16, 1824, y0 + 58), r=12, fill=GREEN_BG, outline=GREEN, width=1)
-        draw.text((1632, y0 + 25), badge, font=F_MONO_SM, fill=GREEN)
+        rrect(draw, (1580, y0 + 16, 1828, y0 + 58), r=12, fill=GREEN_BG, outline=GREEN, width=1)
+        draw.text((1598, y0 + 25), badge, font=F_MONO_SM, fill=GREEN)
 
     rrect(draw, (64, 888, 1856, 995), r=18, fill=(22, 32, 46), outline=CYAN, width=2)
     draw.text((104, 912), "icmd 2.0  —  Turn Any Live iOS App Into a Scriptable Localhost Service", font=F_H2, fill=TEXT)
@@ -298,20 +311,30 @@ def render_act3(t_act, data):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--json", required=True)
-    p.add_argument("--shot", required=True)
+    p.add_argument("--fast-shot-json", required=True)
+    p.add_argument("--shot-sysalert", required=True)
+    p.add_argument("--shot-inapp", required=True)
+    p.add_argument("--shot-chat", required=True)
     p.add_argument("--mp4-out", required=True)
     p.add_argument("--gif-out", required=True)
     args = p.parse_args()
 
     with open(args.json, "r", encoding="utf-8") as f:
         data = json.load(f)
-    phone_img = Image.open(args.shot).convert("RGB")
+    with open(args.fast_shot_json, "r", encoding="utf-8") as f:
+        fast_shot = json.load(f)
+
+    shots = {
+        "sysalert": Image.open(args.shot_sysalert).convert("RGB"),
+        "inapp": Image.open(args.shot_inapp).convert("RGB"),
+        "chat": Image.open(args.shot_chat).convert("RGB"),
+    }
 
     icmd_samples = data["icmd"]["viewTree_d8"]["samples_ms"]
     wda_samples = data["wda"]["source_xml"]["samples_ms"]
     speedup = data["wda"]["source_xml"]["p50_ms"] / data["icmd"]["viewTree_d8"]["p50_ms"]
 
-    act1_s, act2_s, act3_s = 9.5, 8.0, 6.5
+    act1_s, act2_s, act3_s = 9.0, 9.5, 6.5
     total_s = act1_s + act2_s + act3_s
     total_frames = int(total_s * FPS)
 
@@ -338,9 +361,9 @@ def main():
         if t < act1_s:
             frame = render_act1(t, icmd_samples, wda_samples, speedup)
         elif t < act1_s + act2_s:
-            frame = render_act2(t - act1_s, phone_img)
+            frame = render_act2(t - act1_s, shots)
         else:
-            frame = render_act3(t - act1_s - act2_s, data)
+            frame = render_act3(t - act1_s - act2_s, data, fast_shot)
         draw_footer(ImageDraw.Draw(frame), t, total_s)
         ff.stdin.write(frame.tobytes())
 
@@ -349,7 +372,6 @@ def main():
     if ff.returncode != 0:
         raise RuntimeError(f"ffmpeg failed: {err.decode('utf-8', 'ignore')}")
 
-    # Generate lightweight palette-optimized GIF preview for README
     subprocess.run(
         [
             "ffmpeg", "-y", "-i", args.mp4_out,

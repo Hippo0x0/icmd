@@ -900,19 +900,31 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
         return [self errorResponseWithId:reqId code:@"capture_failed" message:@"No visible windows."];
     }
     BOOL afterUpdates = params[@"afterScreenUpdates"] ? [params[@"afterScreenUpdates"] boolValue] : YES;
+    NSString *fmtStr = [params[@"format"] isKindOfClass:[NSString class]] ? [params[@"format"] lowercaseString] : @"png";
+    BOOL isJPEG = ([fmtStr isEqualToString:@"jpeg"] || [fmtStr isEqualToString:@"jpg"]);
+    CGFloat quality = [params[@"quality"] isKindOfClass:[NSNumber class]] ? MIN(MAX([params[@"quality"] doubleValue], 0.1), 1.0) : 0.8;
     CGRect bounds = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
     if (bounds.size.width <= 0 || bounds.size.height <= 0) {
         return [self errorResponseWithId:reqId code:@"capture_failed" message:@"Invalid scene bounds."];
     }
-    CGFloat scale = scene ? scene.screen.scale : UIScreen.mainScreen.scale;
+    CGFloat nativeScale = scene ? scene.screen.scale : UIScreen.mainScreen.scale;
+    CGFloat scale = nativeScale;
+    if ([params[@"scale"] isKindOfClass:[NSNumber class]]) {
+        double reqScale = [params[@"scale"] doubleValue];
+        if (reqScale > 0) {
+            scale = (CGFloat)MIN(MAX(reqScale, 0.25), (double)nativeScale);
+        }
+    }
 
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.scale = scale;
-    fmt.opaque = NO;
+    fmt.opaque = isJPEG;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:bounds.size format:fmt];
     UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [[UIColor clearColor] setFill];
-        [ctx fillRect:CGRectMake(0, 0, bounds.size.width, bounds.size.height)];
+        if (!isJPEG) {
+            [[UIColor clearColor] setFill];
+            [ctx fillRect:CGRectMake(0, 0, bounds.size.width, bounds.size.height)];
+        }
         for (UIWindow *w in windows) {
             CGContextSaveGState(ctx.CGContext);
             CGContextTranslateCTM(ctx.CGContext,
@@ -922,16 +934,19 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
             CGContextRestoreGState(ctx.CGContext);
         }
     }];
-    NSData *png = UIImagePNGRepresentation(img);
-    if (!png) {
-        return [self errorResponseWithId:reqId code:@"capture_failed" message:@"PNG encoding failed."];
+    NSData *encoded = isJPEG ? UIImageJPEGRepresentation(img, quality) : UIImagePNGRepresentation(img);
+    if (!encoded) {
+        return [self errorResponseWithId:reqId code:@"capture_failed" message:@"Image encoding failed."];
     }
+    NSString *b64 = [encoded base64EncodedStringWithOptions:0];
     return [self okResponseWithId:reqId payload:@{
-        @"format": @"png",
+        @"format": isJPEG ? @"jpeg" : @"png",
         @"width": @(img.size.width),
         @"height": @(img.size.height),
         @"scale": @(img.scale),
-        @"pngBase64": [png base64EncodedStringWithOptions:0],
+        @"bytes": @(encoded.length),
+        @"dataBase64": b64,
+        @"pngBase64": isJPEG ? @"" : b64,
     }];
 }
 
