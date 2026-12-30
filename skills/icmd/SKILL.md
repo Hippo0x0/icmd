@@ -30,8 +30,13 @@ description: Drive and inspect a live iOS app on a simulator or physical iPhone 
    icmd --device "<device>" autoscroll --direction both --duration 8 --speed 1200 --wait
    icmd --device "<device>" swipe --x1 200 --y1 680 --x2 200 --y2 160 --repeat 5
    ```
-4. **Start the optional XCTest sidecar (only needed for SpringBoard alerts or Release HID touches)**:
+4. **Start the optional XCTest sidecar (SpringBoard alerts, Release HID touches, system screenshot, Home / app lifecycle, or custom runner commands)**:
    ```bash
    icmd runner start --device "<device>" --team-id "<TEAM_ID>"
    icmd --device "<device>" dismiss --system --strategy allow
+   icmd --device "<device>" shot --system -o /tmp/system.png
+   icmd --device "<device>" home
+   icmd --device "<device>" app activate <bundle_id>
+   icmd --device "<device>" send --runner listCommands
+   icmd --device "<device>" runner stop
    ```

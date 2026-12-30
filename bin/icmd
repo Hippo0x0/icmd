@@ -49,10 +49,11 @@ def parse_args():
     tree.add_argument("--include-hidden", action="store_true")
 
     for name in ("shot", "capture"):
-        cap = sub.add_parser(name, help="Capture the foreground app screen as PNG.")
+        cap = sub.add_parser(name, help="Capture the foreground app screen (or --system full screen) as PNG.")
         cap.add_argument("-o", "--out", required=True, help="Output PNG path.")
         cap.add_argument("--include-excluded-windows", action="store_true")
         cap.add_argument("--before-updates", action="store_true")
+        cap.add_argument("--system", action="store_true", help="Capture system-level screen via XCTest sidecar (:47667).")
 
     tap = sub.add_parser("tap", help="Tap a view by point/query (or --hid via XCTest sidecar).")
     add_query_arguments(tap)
@@ -103,6 +104,12 @@ def parse_args():
     dis.add_argument("--fallback-first", action="store_true", help="Tap first system alert button if no rule matches.")
     dis.add_argument("--in-app", action="store_true", help="Only dismiss in-app modal (:47666).")
     dis.add_argument("--system", action="store_true", help="Only dismiss SpringBoard system alert (:47667).")
+
+    sub.add_parser("home", help="Press the system Home button via XCTest sidecar (:47667).")
+
+    app_p = sub.add_parser("app", help="Activate or terminate any app by bundle ID via XCTest sidecar (:47667).")
+    app_p.add_argument("action", choices=["activate", "terminate"])
+    app_p.add_argument("bundle_id", help="Target bundle identifier (e.g. com.apple.Preferences).")
 
     send = sub.add_parser("send", help="Send an app-defined or raw JSON-RPC command.")
     send.add_argument("name")
@@ -363,8 +370,10 @@ def main():
             print(json.dumps(send_cmd(h, p, args.token, "hidTap", params, args.timeout), indent=2, ensure_ascii=False))
         return
 
-    use_runner = (args.command in ("ping", "send") and getattr(args, "runner", False)) or (
-        args.command == "modal" and args.system
+    use_runner = (
+        (args.command in ("ping", "send") and getattr(args, "runner", False))
+        or (args.command in ("modal", "shot", "capture") and getattr(args, "system", False))
+        or args.command in ("home", "app")
     )
     target_port = args.runner_port if use_runner else args.port
     expected_bid = None if use_runner else args.expected_bundle_id
@@ -372,6 +381,11 @@ def main():
     with connect_port(args, target_port, expected_bid) as (host, port):
         if args.command == "ping":
             payload = send_cmd(host, port, args.token, "ping", {}, args.timeout)
+        elif args.command == "home":
+            payload = send_cmd(host, port, args.token, "home", {}, args.timeout)
+        elif args.command == "app":
+            rpc = "activateApp" if args.action == "activate" else "terminateApp"
+            payload = send_cmd(host, port, args.token, rpc, {"bundleId": args.bundle_id}, args.timeout)
         elif args.command == "modal":
             rpc = "systemAlert" if args.system else "modal"
             payload = send_cmd(host, port, args.token, rpc, {}, args.timeout)
@@ -388,10 +402,13 @@ def main():
                 print(text)
             return
         elif args.command in ("shot", "capture"):
-            payload = send_cmd(host, port, args.token, "captureScreen", {
-                "includeExcludedWindows": args.include_excluded_windows,
-                "afterScreenUpdates": not args.before_updates,
-            }, args.timeout)
+            if getattr(args, "system", False):
+                payload = send_cmd(host, port, args.token, "systemShot", {}, max(args.timeout, 15.0))
+            else:
+                payload = send_cmd(host, port, args.token, "captureScreen", {
+                    "includeExcludedWindows": args.include_excluded_windows,
+                    "afterScreenUpdates": not args.before_updates,
+                }, args.timeout)
             p = os.path.abspath(args.out)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "wb") as f:

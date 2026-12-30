@@ -77,17 +77,25 @@ icmd runner start --device "iPhone17Pro" --team-id "<YOUR_TEAM_ID>"
 # Dismiss SpringBoard permission / paste alerts
 icmd --device "iPhone17Pro" dismiss --system --strategy allow
 
-# Real HID tap & inertial fling (works on Release builds too)
+# Real HID tap, inertial fling, system screenshot, Home & cross-app lifecycle
 icmd --device "iPhone17Pro" tap --hid --x 200 --y 420
 icmd --device "iPhone17Pro" swipe --x1 200 --y1 680 --x2 200 --y2 160 --repeat 5
+icmd --device "iPhone17Pro" shot --system -o /tmp/system.png
+icmd --device "iPhone17Pro" home
+icmd --device "iPhone17Pro" app activate com.example.app
+icmd --device "iPhone17Pro" send --runner listCommands
 ```
+
+Both channels support custom commands:
+- In-app (`:47666`): `registerCommand:handler:` (ObjC) / `registerCommand(_:handler:)` (Swift) → `icmd send <name> --params '{...}'`
+- XCTest Sidecar (`:47667`): `ICMDRunnerServerTests.registerCommand(_:handler:)` → `icmd send --runner <name> --params '{...}'`
 
 ---
 
 ## Built-In Commands
 
 - **In-app (`:47666`)**: `ping`, `viewTree`, `captureScreen`, `tap` (`UIControl` / `UISwitch` / `UITableView` / `UICollectionView` / `accessibilityActivate`), `scroll`, `autoScroll` (ObjC), `setText`, `modal`, `dismissModal`, plus app-defined custom commands (`registerCommand:`).
-- **XCTest Sidecar (`:47667`)**: `ping`, `systemAlert`, `dismissSystemAlert`, `hidTap`, `hidSwipe`, `stop`.
+- **XCTest Sidecar (`:47667`)**: `ping`, `listCommands`, `systemAlert`, `dismissSystemAlert`, `hidTap`, `hidSwipe`, `home`, `activateApp`, `terminateApp`, `systemShot`, `stop`, plus custom commands (`ICMDRunnerServerTests.registerCommand(_:handler:)`).
 
 ## Security Model
 

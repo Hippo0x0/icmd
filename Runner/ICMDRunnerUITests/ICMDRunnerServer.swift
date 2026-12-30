@@ -2,11 +2,39 @@ import Darwin
 import Foundation
 import XCTest
 
+public struct ICMDRunnerError: Error {
+    public let code: String
+    public let message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
+}
+
+public typealias ICMDRunnerCommandHandler = ([String: Any]) throws -> [String: Any]
+
 /// Lightweight loopback-only XCTest sidecar for `icmd` (default 127.0.0.1:47667).
 /// Handles out-of-process SpringBoard system alerts (Local Network, Allow Paste,
-/// Location, Notifications, ATT, Low Battery) and system-level HID tap/swipe
-/// injection (works on Release builds, React Native Fabric Pressables, and WebViews).
+/// Location, Notifications, ATT, Low Battery), system-level HID tap/swipe,
+/// Home/app-lifecycle/systemShot, and custom registered XCTest commands.
 final class ICMDRunnerServerTests: XCTestCase {
+    private static var customHandlers: [String: ICMDRunnerCommandHandler] = [:]
+    private static let builtInCommands: [String] = [
+        "ping", "listCommands", "systemAlert", "dismissSystemAlert",
+        "hidTap", "hidSwipe", "home", "activateApp", "terminateApp",
+        "systemShot", "stop"
+    ]
+
+    /// Register a custom out-of-process XCTest command callable via `icmd send --runner <name>`.
+    public static func registerCommand(_ name: String, handler: @escaping ICMDRunnerCommandHandler) {
+        customHandlers[name] = handler
+    }
+
+    /// Unregister a previously registered custom XCTest command.
+    public static func unregisterCommand(_ name: String) {
+        customHandlers.removeValue(forKey: name)
+    }
     private static let defaultAllowButtons: [String] = [
         "Allow", "Allow Paste", "Allow While Using App", "Allow Once",
         "OK", "Continue", "Trust", "Close", "Not Now",
@@ -71,7 +99,7 @@ final class ICMDRunnerServerTests: XCTestCase {
         defer { close(fd) }
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        var tv = timeval(tv_sec: 20, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -115,6 +143,16 @@ final class ICMDRunnerServerTests: XCTestCase {
         }
         let params = obj["params"] as? [String: Any] ?? [:]
 
+        if let custom = Self.customHandlers[cmd] {
+            do {
+                return ok(id, try custom(params))
+            } catch let runnerErr as ICMDRunnerError {
+                return err(id, runnerErr.code, runnerErr.message)
+            } catch {
+                return err(id, "custom_command_failed", error.localizedDescription)
+            }
+        }
+
         switch cmd {
         case "ping":
             let alert = springboard.alerts.firstMatch
@@ -124,6 +162,11 @@ final class ICMDRunnerServerTests: XCTestCase {
                 "springboardAlertPresent": alert.exists,
                 "timestamp": Date().timeIntervalSince1970
             ])
+        case "listCommands":
+            return ok(id, [
+                "builtin": Self.builtInCommands,
+                "custom": Array(Self.customHandlers.keys).sorted()
+            ])
         case "systemAlert":
             return ok(id, inspectSystemAlert())
         case "dismissSystemAlert":
@@ -132,6 +175,32 @@ final class ICMDRunnerServerTests: XCTestCase {
             return hidTap(id: id, params: params)
         case "hidSwipe":
             return hidSwipe(id: id, params: params)
+        case "home":
+            XCUIDevice.shared.press(.home)
+            return ok(id, ["action": "home"])
+        case "activateApp":
+            guard let bundleId = params["bundleId"] as? String, !bundleId.isEmpty else {
+                return err(id, "invalid_params", "Missing required parameter 'bundleId'.")
+            }
+            XCUIApplication(bundleIdentifier: bundleId).activate()
+            return ok(id, ["action": "activateApp", "bundleId": bundleId])
+        case "terminateApp":
+            guard let bundleId = params["bundleId"] as? String, !bundleId.isEmpty else {
+                return err(id, "invalid_params", "Missing required parameter 'bundleId'.")
+            }
+            XCUIApplication(bundleIdentifier: bundleId).terminate()
+            return ok(id, ["action": "terminateApp", "bundleId": bundleId])
+        case "systemShot":
+            let screenshot = XCUIScreen.main.screenshot()
+            let png = screenshot.pngRepresentation
+            let image = screenshot.image
+            return ok(id, [
+                "pngBase64": png.base64EncodedString(),
+                "width": Double(image.size.width),
+                "height": Double(image.size.height),
+                "scale": Double(image.scale),
+                "bytes": png.count
+            ])
         case "stop":
             shouldStop = true
             return ok(id, ["stopping": true])
